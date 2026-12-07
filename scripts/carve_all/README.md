@@ -6,6 +6,7 @@ Runs several file carvers over a raw disk image in one pass. It hashes the evide
 |---|---|---|
 | `carve_all_win.sh` | Windows disks (NTFS) | Ready |
 | `carve_all_linux.sh` | Linux disks (ext4, XFS, Btrfs, ZFS) | In progress |
+| `carve_all_macos.sh` | macOS disks (APFS, HFS+) | In progress |
 
 ## How it works
 
@@ -21,7 +22,7 @@ Runs several file carvers over a raw disk image in one pass. It hashes the evide
 **Region mode** (`-r <start>:<count>`) carves a sector range that has no filesystem, such as an "Unallocated" row in `mmls` output:
 
 1. Copies that range out with `dd`.
-2. Builds an entropy map in 256 MiB chunks, marking each chunk as empty, data or high-entropy. If the whole range is zeros, carving is skipped (`-F` overrides).
+2. Builds an entropy map in 256 MiB chunks, marking each chunk as zero, fill (one repeated byte, such as `0x01`), sparse (mostly one value but with some data), data or high-entropy. If the range holds no data at all (only zero or fill chunks), carving is skipped (`-F` overrides). Low entropy alone does not count as empty, because a large chunk can hold tens of KiB of data and still score under 0.01 bits per byte.
 3. Looks for leftover boot sectors, which can reveal deleted or hidden partitions.
 4. Carves the range with foremost, PhotoRec and scalpel.
 5. Runs bulk_extractor on the range, or with `-X` filters an earlier whole-image bulk_extractor run down to it.
@@ -63,12 +64,12 @@ Run `mmls <image>` first to find partition starts and unallocated ranges, and `f
 | Option | Meaning |
 |---|---|
 | `-i IMAGE` | Evidence image: raw/dd, or an affuse `.raw` view (required) |
-| `-o OUTDIR` | Output directory. It must be empty or not exist yet. |
+| `-o OUTDIR` | Output directory. It must be empty or not exist yet. Default: `./carve_<image>_<UTC timestamp>` |
 | `-e SHA256` | Expected SHA-256 of the image |
 | `-p OFFSET` | Volume mode: start sector of an NTFS volume |
 | `-r START:COUNT` | Region mode: sector range to carve |
 | `-X BE_DIR` | Region mode: filter this bulk_extractor output instead of running it again |
-| `-F` | Region mode: carve the range even if it is all zeros |
+| `-F` | Region mode: carve the range even if it holds no data |
 | `-b SECTOR_SIZE` | Bytes per sector (default 512; use 4096 for 4Kn disks) |
 | `-j THREADS` | bulk_extractor threads (default: all CPUs) |
 | `-S` | Volume mode: also carve file slack |
@@ -98,6 +99,14 @@ OUTDIR/
 ```
 
 A file named `INCOMPLETE` stays in the output directory if a run fails or is interrupted.
+
+To check the output later, run these from inside the output directory. The paths in both files are relative, so this still works after the directory is moved or copied.
+
+```bash
+sha256sum -c manifest.sha256.sha256 && sha256sum -c manifest.sha256
+```
+
+In region mode, if the region holds no data but bulk_extractor (or the `-X` filter) still reports features with offsets inside it, `REPORT.txt` warns that those offsets are wrong. bulk_extractor sometimes places items nested in other data at the wrong offset, so do not rely on them.
 
 `00_extracted/` is not carved output. It holds the free clusters, slack or region the carvers read, which is a copy of part of the image. `REPORT.txt` records its SHA-256 and the exact `blkls` or `dd` command to rebuild it, so it can be deleted with `-D` (or by hand) and recreated later if needed. It is not included in `manifest.sha256`.
 

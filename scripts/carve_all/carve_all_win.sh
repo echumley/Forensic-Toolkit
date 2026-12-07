@@ -18,8 +18,9 @@
 #   Region mode (-r) carves a sector range that belongs to no filesystem, such
 #   as an "Unallocated" row in mmls output. The range is extracted with dd,
 #   profiled by entropy in 256 MiB chunks, searched for leftover boot sectors
-#   (NTFS, exFAT, FAT, BitLocker), then carved. An all-zero region is not carved unless -F
-#   is given. With -X, an earlier whole-image bulk_extractor run is filtered to
+#   (NTFS, exFAT, FAT, BitLocker), then carved. A region that holds no data
+#   (every byte 0x00, or one repeated fill byte) is not carved unless -F is
+#   given. With -X, an earlier whole-image bulk_extractor run is filtered to
 #   the region instead of scanning again.
 #
 #   In both modes the image is hashed before and after carving, every output
@@ -45,7 +46,7 @@
 #   -r START:COUNT  region mode: sector range to carve, as listed by mmls
 #   -X BE_DIR       region mode: filter this bulk_extractor output instead of
 #                   running bulk_extractor again
-#   -F              region mode: carve even if the region is all zeros
+#   -F              region mode: carve even if the region holds no data
 #   -j THREADS      bulk_extractor threads (default: all CPUs)
 #   -S              volume mode: also extract and carve file slack (foremost)
 #   -B              skip bulk_extractor
@@ -87,6 +88,7 @@ THREADS="$(nproc 2>/dev/null || echo 4)"
 SECTOR=512
 DO_SLACK=0 DO_BE=1 DO_SCALPEL=1 FORCE=0 DO_DELETE=0
 HAVE_ENT=0 HAVE_SIGFIND=0
+NODATA=""         # set when a region holds no data, for the log and report
 ARCH="$(uname -m)"
 SCALPEL_NOTE=""    # why scalpel did not run, for the log and report
 SKIPPED=()         # optional tools that are not installed
@@ -377,8 +379,22 @@ extract_region() {
   FM_FLAGS=(-q -b "$SECTOR")   # no filesystem, so check every sector boundary
 }
 
+read_chunk() {   # bytes [$1, $1 + $2) of the carving target
+  dd if="$TARGET" bs=1M iflag=skip_bytes,count_bytes skip="$1" count="$2" status=none
+}
+
+fill_byte() {   # prints 0xNN if every byte in [$1, $1 + $2) is that one value
+  local first
+  first=$(read_chunk "$1" 1 | od -An -tu1 | tr -d ' \n')
+  [[ -n "$first" ]] || return 0
+  if cmp -s -n "$2" <(read_chunk "$1" "$2") \
+       <(head -c "$2" /dev/zero | tr '\0' "\\$(printf '%03o' "$first")"); then
+    printf '0x%02x' "$first"
+  fi
+}
+
 entropy_map() {
-  local n i off len e class s1 s2 nonempty
+  local n i off len e class fill s1 s2 fills
   if (( ! HAVE_ENT )); then
     ENT_SUMMARY="    not run (ent not installed)"
     return 0
@@ -390,9 +406,22 @@ entropy_map() {
   for (( i = 0; i < n; i++ )); do
     off=$(( i * CHUNK )); len=$CHUNK
     if (( off + len > R_LEN )); then len=$(( R_LEN - off )); fi
-    e=$(dd if="$TARGET" bs=1M iflag=skip_bytes,count_bytes skip="$off" count="$len" status=none \
-          | ent -t | awk -F, 'NR == 2 { print $3 }')
-    class=$(awk -v e="$e" 'BEGIN { if (e < 0.01) print "empty"; else if (e > 7.99) print "high-entropy"; else print "data" }')
+    e=$(read_chunk "$off" "$len" | ent -t | awk -F, 'NR == 2 { print $3 }')
+    # Low entropy is not the same as empty: under 0.01 bits per byte can still
+    # hide tens of KiB of data in a large chunk. Only a chunk whose bytes are
+    # all one value holds nothing to carve; anything else low is "sparse".
+    if awk -v e="$e" 'BEGIN { exit !(e < 0.01) }'; then
+      fill=$(fill_byte "$off" "$len")
+      case "$fill" in
+        0x00) class="zero" ;;
+        "")   class="sparse" ;;
+        *)    class="fill $fill" ;;
+      esac
+    elif awk -v e="$e" 'BEGIN { exit !(e > 7.99) }'; then
+      class="high-entropy"
+    else
+      class="data"
+    fi
     s1=$(( R_START + off / SECTOR ))
     s2=$(( R_START + (off + len) / SECTOR - 1 ))
     printf '%d\t%d\t%d\t%d\t%s\t%s\n' "$i" "$s1" "$s2" "$len" "$e" "$class" >> "$ENTMAP"
@@ -411,12 +440,18 @@ entropy_map() {
       END { if (c != "") printf "    %-13s sectors %d-%d (%d chunks)\n", c, s, e, n }' "$ENTMAP")
   echo "$ENT_SUMMARY"
 
-  nonempty=$(awk -F'\t' 'NR > 1 && $6 != "empty"' "$ENTMAP" | wc -l)
-  if (( nonempty == 0 )); then
-    if (( FORCE )); then
-      warn "The region is all zeros. Carving anyway because of -F."
+  # No data at all: every chunk is zeros or one repeated fill byte.
+  if ! awk -F'\t' 'NR > 1 && $6 != "zero" && $6 !~ /^fill / { found = 1 } END { exit !found }' "$ENTMAP"; then
+    fills=$(awk -F'\t' 'NR > 1 { v = ($6 == "zero") ? "0x00" : substr($6, 6); if (!(v in seen)) { seen[v]; out = out (out ? ", " : "") v } } END { print out }' "$ENTMAP")
+    if [[ "$fills" == *,* ]]; then
+      NODATA="the region holds no data: each chunk is one repeated byte ($fills)"
     else
-      info "The region is all zeros, so carving is skipped. Use -F to carve anyway."
+      NODATA="the region holds no data: every byte is $fills"
+    fi
+    if (( FORCE )); then
+      warn "${NODATA^}. Carving anyway because of -F."
+    else
+      info "${NODATA^}, so carving is skipped. Use -F to carve anyway."
       SKIP_CARVING=1
     fi
   fi
@@ -536,7 +571,8 @@ write_manifest() {
       ! -name 'manifest.sha256*' ! -name 'carve.log' ! -name 'REPORT.txt' \
       ! -name 'duplicates.txt' ! -name 'INCOMPLETE' -print0 \
       | sort -z | xargs -0 -r sha256sum ) > "$MANIFEST"
-  sha256sum "$MANIFEST" > "$MANIFEST.sha256"
+  # Relative name, so the check still works after the output folder is moved.
+  ( cd "$OUTBASE" && sha256sum manifest.sha256 ) > "$MANIFEST.sha256"
 
   # Group carved files (01-03 directories) that have the same hash.
   awk '
@@ -625,7 +661,7 @@ write_report() {
       fi
       if (( SKIP_CARVING )); then
         echo
-        echo "The region is all zeros, so carving was skipped."
+        echo "${NODATA^}, so carving was skipped."
       fi
     fi
     echo
@@ -640,6 +676,14 @@ write_report() {
       echo "scalpel (custom)  : $SCALPEL_NOTE"
     fi
     echo "bulk_extractor    : $BE_NOTE"
+    if [[ -d "$OUT_BE" ]] && (( SKIP_CARVING )); then
+      n=$(cat "$OUT_BE"/*.txt 2>/dev/null | grep -vc '^#' || true)
+      if (( n > 0 )); then
+        echo "    Note: $n feature line(s) give offsets inside this region, but it holds no data."
+        echo "    bulk_extractor placed them here wrongly (typically items nested in other"
+        echo "    data); do not rely on these offsets."
+      fi
+    fi
     if [[ -d "$OUT_BE" ]]; then
       for f in "$OUT_BE"/*.txt; do
         [[ -s "$f" ]] || continue
