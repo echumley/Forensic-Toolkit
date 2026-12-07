@@ -74,6 +74,7 @@ Run `mmls <image>` first to find partition starts and unallocated ranges, and `f
 | `-S` | Volume mode: also carve file slack |
 | `-B` | Skip bulk_extractor |
 | `-C` | Skip scalpel |
+| `-D` | Delete `00_extracted/` at the end, but only if the run succeeded and the image hash still matches |
 | `-h` / `-V` | Show help or the version |
 
 Exit status: `0` success, `1` error, `2` the image's hash did not match, `130` interrupted.
@@ -87,7 +88,7 @@ OUTDIR/
 ├── manifest.sha256       hash of every output file (its own hash is in manifest.sha256.sha256)
 ├── duplicates.txt        identical files carved more than once
 ├── entropy_map.tsv       region mode
-├── 00_extracted/         the extracted data that was carved; delete it after review
+├── 00_extracted/         the data the carvers read (removed with -D)
 ├── 01_foremost/
 ├── 01b_foremost_slack/   volume mode with -S
 ├── 02_photorec/
@@ -97,6 +98,8 @@ OUTDIR/
 ```
 
 A file named `INCOMPLETE` stays in the output directory if a run fails or is interrupted.
+
+`00_extracted/` is not carved output. It holds the free clusters, slack or region the carvers read, which is a copy of part of the image. `REPORT.txt` records its SHA-256 and the exact `blkls` or `dd` command to rebuild it, so it can be deleted with `-D` (or by hand) and recreated later if needed. It is not included in `manifest.sha256`.
 
 ## Requirements
 

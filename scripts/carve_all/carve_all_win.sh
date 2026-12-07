@@ -6,7 +6,7 @@
 # SYNOPSIS
 #   carve_all_win.sh -i IMAGE [-o OUTDIR] [-e SHA256] [-b SECTOR_SIZE]
 #                    [-p OFFSET | -r START:COUNT [-X BE_DIR] [-F]]
-#                    [-j THREADS] [-S] [-B] [-C]
+#                    [-j THREADS] [-S] [-B] [-C] [-D]
 #   carve_all_win.sh -h | -V
 #
 # DESCRIPTION
@@ -27,6 +27,10 @@
 #   REPORT.txt explains how to map carved files back to image offsets. A file
 #   named INCOMPLETE stays in the output directory if the run does not finish.
 #
+#   The data the carvers read (unallocated clusters, slack or the region) is
+#   kept in 00_extracted/ unless -D is given. It is a copy of part of the
+#   image, and REPORT.txt has the commands to rebuild it and its hash to check.
+#
 #   Run as a normal user, not root: root cannot read an affuse mount made by
 #   another user unless it was mounted with -o allow_root.
 #
@@ -46,6 +50,8 @@
 #   -S              volume mode: also extract and carve file slack (foremost)
 #   -B              skip bulk_extractor
 #   -C              skip scalpel (always skipped on non-x86_64 machines)
+#   -D              delete 00_extracted/ at the end, if the run succeeded
+#                   and the image hash still matches
 #   -h              show this help
 #   -V              show the version
 #
@@ -79,7 +85,7 @@ readonly PHOTOREC_UNIT=512                                 # PhotoRec's f<N> nam
 IMAGE="" OUTBASE="" OFFSET="" EXPECTED="" REGION="" BE_EXISTING=""
 THREADS="$(nproc 2>/dev/null || echo 4)"
 SECTOR=512
-DO_SLACK=0 DO_BE=1 DO_SCALPEL=1 FORCE=0
+DO_SLACK=0 DO_BE=1 DO_SCALPEL=1 FORCE=0 DO_DELETE=0
 HAVE_ENT=0 HAVE_SIGFIND=0
 ARCH="$(uname -m)"
 SCALPEL_NOTE=""    # why scalpel did not run, for the log and report
@@ -118,7 +124,7 @@ on_signal() {
 
 parse_args() {
   local opt
-  while getopts ":i:o:p:e:r:X:j:b:SBCFhV" opt; do
+  while getopts ":i:o:p:e:r:X:j:b:SBCDFhV" opt; do
     case "$opt" in
       i) IMAGE="$OPTARG" ;;
       o) OUTBASE="$OPTARG" ;;
@@ -131,6 +137,7 @@ parse_args() {
       S) DO_SLACK=1 ;;
       B) DO_BE=0 ;;
       C) DO_SCALPEL=0 ;;
+      D) DO_DELETE=1 ;;
       F) FORCE=1 ;;
       h) usage 0 ;;
       V) echo "carve_all_win.sh $VERSION"; exit 0 ;;
@@ -644,10 +651,40 @@ write_report() {
     echo
     echo "Duplicate groups  : $DUP_GROUPS (same content carved more than once, listed in duplicates.txt)"
     echo "Output manifest   : manifest.sha256 (hashed in manifest.sha256.sha256)"
-    echo "Extracted data    : 00_extracted/ can be deleted after review; its hash is recorded above."
+    echo "Extracted data    : $EXTRACT_NOTE"
+    rebuild_commands | sed 's/^/    /'
     echo
     report_mapping
   } | tee "$REPORT"
+}
+
+rebuild_commands() {   # commands that recreate 00_extracted/ byte for byte from the image
+  if [[ "$MODE" == "volume" ]]; then
+    echo "blkls -b $SECTOR -o $OFFSET \"$IMAGE\" > unalloc.blkls"
+    if (( DO_SLACK )); then
+      echo "blkls -s -b $SECTOR -o $OFFSET \"$IMAGE\" > slack.blkls"
+    fi
+  else
+    echo "dd if=\"$IMAGE\" of=$(basename "$TARGET") bs=1M iflag=skip_bytes,count_bytes skip=$R_BASE count=$R_LEN"
+  fi
+}
+
+remove_extracted() {
+  EXTRACT_NOTE="kept in 00_extracted/"
+  if (( ! DO_DELETE )); then return 0; fi
+  if (( ! INTEGRITY_OK )); then
+    warn "Keeping 00_extracted/ (-D ignored) because the image hash changed during the run."
+    EXTRACT_NOTE="kept in 00_extracted/; -D was ignored because the image hash changed"
+    return 0
+  fi
+  [[ "$WORK" == "$OUTBASE/00_extracted" ]] || die "Refusing to delete an unexpected path: $WORK"
+  info "Deleting 00_extracted/ (-D). Its hashes and rebuild commands are in the report."
+  if rm -rf -- "$WORK"; then
+    EXTRACT_NOTE="deleted (-D); rebuild with the commands below and compare the hashes above"
+  else
+    warn "Could not fully delete $WORK."
+    EXTRACT_NOTE="deletion with -D failed; check 00_extracted/"
+  fi
 }
 
 # ---------------------------------------------------------------- main
@@ -680,6 +717,7 @@ main() {
   run_bulk_extractor
   hash_image_after
   write_manifest
+  remove_extracted
   write_report
 
   if [[ -n "${SUDO_USER:-}" ]]; then chown -R "$SUDO_USER": "$OUTBASE"; fi
