@@ -1,0 +1,8 @@
+set:        Win11_23H2_22631.3155_Education_x64
+created:    2026-12-08T09:51:29Z
+source_iso: 22631.3155.240209-2255.23H2_NI_RELEASE_SVC_PROD1_CLIENTMULTI_X64FRE_EN-US.ISO
+iso_sha256: 90ccd1d0d42e0575d856b618f57cbe89558e9f0cd2de435ec3126470cf9953a0
+image:      sources/install.wim  index 2
+files:      131634 (non-empty)
+unique:     sha256 85233, sha1 85233, md5 85233
+tools:      wimlib-imagex 1.14.4-1.1build2 (using wimlib 1.14.4-1.1build2); hashdeep 4.4
