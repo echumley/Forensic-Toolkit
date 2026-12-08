@@ -1,6 +1,6 @@
-# generate_hashsets
+# Generate Hashsets
 
-Builds a known-good hash set from a Windows install ISO. Import it into Autopsy (or another tool that supports hash sets) to mark stock Windows files as known, so they can be filtered out of an examination.
+Builds a known-good hash set from a Windows install ISO. Import it into Autopsy (or another tool that supports hash sets) to mark stock Windows files as known so that you can filter them out of an examination.
 
 ## Getting an ISO from UUP dump
 
