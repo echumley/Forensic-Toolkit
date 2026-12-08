@@ -7,7 +7,7 @@ Builds a known-good hash set from a Windows install ISO. Import it into Autopsy 
 Microsoft's public ISOs only exist for some builds. [UUP dump](https://uupdump.net) builds an ISO for almost any build from files on Microsoft's update servers, so you can match the build on the evidence.
 
 1. Find the build on the evidence, for example `22631.3155`. On a disk image, the `CurrentBuild` and `UBR` values in `SOFTWARE\Microsoft\Windows NT\CurrentVersion` give the two parts.
-2. On uupdump.net, pick the version (for example 23H2), then the build. The [UUP dump FAQ](https://git.uupdump.net/uup-dump/misc/src/branch/master/FAQ.md) recommends feature updates over cumulative update entries.
+2. On uupdump.net, pick the version (for example, 23H2), then the build. The [UUP dump FAQ](https://git.uupdump.net/uup-dump/misc/src/branch/master/FAQ.md) recommends feature updates over cumulative update entries.
 3. Choose the language, then the edition. Enterprise, Education and Pro Education are built from **Pro**, so select Pro. To get them as separate images, choose the download method that adds the extra editions.
 4. Choose **Download and convert to ISO** and download the zip package.
 5. Install what the converter needs and run the Linux script in the extracted package:
@@ -20,7 +20,7 @@ Microsoft's public ISOs only exist for some builds. [UUP dump](https://uupdump.n
 
    It downloads the files from Microsoft and writes the ISO into the same folder, with a name like `22631.3155.240209-2255.23H2_NI_RELEASE_SVC_PROD1_CLIENTMULTI_X64FRE_EN-US.ISO`.
 
-**The Linux converter does not install updates.** The [converter README](https://git.uupdump.net/uup-dump/converter) says it never adds cumulative updates to the image, so you may get the base build of the UUP set rather than the build you picked. For the full build, convert on Windows (`uup_download_windows.cmd`) with **Include updates** checked. Either way, the hashset script reads the build and revision from the image itself and puts them in the set name, so check that name against the evidence.
+**The Linux converter does not install updates:** The [converter README](https://git.uupdump.net/uup-dump/converter) says it never adds cumulative updates to the image, so you may get the base build of the UUP set rather than the build you picked. For the full build, convert on Windows (`uup_download_windows.cmd`) with **Include updates** checked. Either way, the hashset script reads the build and revision from the image itself and puts them in the set name, so check that name against the evidence.
 
 ## win11_hashset.sh
 
@@ -29,7 +29,7 @@ bash win11_hashset.sh <iso> [index]
 ```
 
 - `<iso>`: a Windows 10 or 11 ISO with `sources/install.wim` or `sources/install.esd` inside.
-- `[index]`: the edition to hash (for example Pro or Home). If you leave it out, the script lists the editions in the image and asks for one.
+- `[index]`: the edition to hash (for example, Pro or Home). If you leave it out, the script lists the editions in the image and asks for one.
 
 Example:
 
@@ -66,6 +66,6 @@ sudo apt install wimtools hashdeep fuse3
 
 ## Notes
 
-- **Use an ISO with updates built in.** The script warns if the image's revision number is 1 or lower, which means no updates are built in. Files changed by later updates will then not match the hash set. See the UUP dump section above for how to get an updated image.
-- **Make one set per build and edition.** File hashes change between Windows builds, so a set only matches systems on the same build.
+- **Use an ISO with updates built in:** The script warns if the image's revision number is 1 or lower, which means no updates are built in. Files changed by later updates will then not match the hash set. See the UUP dump section above for how to get an updated image.
+- **Make one set per build and edition:** File hashes change between Windows builds, so a set only matches systems on the same build.
 - If the script stops partway, it unmounts everything on exit. If the ISO is still mounted, it prints the `sudo umount` command to run.
