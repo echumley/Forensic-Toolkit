@@ -1,3 +1,371 @@
-exports/
+# ==================================================================================================
+# echumley's eneralized .gitignore for Python, Rust, AI agents/Claude, editors, OS, secrets,etc.
+# Comment out any line you want tracked.
+# ==================================================================================================
+
+# -----------------------------------------------------------------------------
+# Secrets & credentials (keep these at the top, never commit)
+# -----------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.env
+.envrc
+.secrets/
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.kdbx
+id_rsa*
+id_ed25519*
+*.gpg
+!*.pub.gpg
+credentials.json
+service-account*.json
+.netrc
+.pypirc
+.npmrc
+.aws/
+.gcloud/
+.azure/
+.kube/config
+*.tfvars
+!*.tfvars.example
+.vault-token
+
+# -----------------------------------------------------------------------------
+# Python
+# -----------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Packaging / distribution
+build/
+dist/
+develop-eggs/
+downloads/
+eggs/
+.eggs/
+sdist/
+wheels/
+share/python-wheels/
+*.egg-info/
+*.egg
+.installed.cfg
+MANIFEST
+pip-log.txt
+pip-delete-this-directory.txt
+pip-wheel-metadata/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+.python-version
+.pdm-python
+.pdm-build/
+__pypackages__/
+.pixi/
+.conda/
+
+# Tooling caches
+.pytest_cache/
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.pyre/
+.pytype/
+.ruff_cache/
+.tox/
+.nox/
+.hypothesis/
+.pyright/
+cython_debug/
+
+# Coverage / test reports
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+*.cover
+*.py,cover
+nosetests.xml
+junit*.xml
+
+# Jupyter / IPython
+.ipynb_checkpoints/
+profile_default/
+ipython_config.py
+
+# Framework leftovers
+*.log
+local_settings.py
+db.sqlite3
+db.sqlite3-journal
+instance/
+.webassets-cache
+.scrapy
+docs/_build/
+site/
+celerybeat-schedule
+celerybeat.pid
+*.sage.py
+
+# -----------------------------------------------------------------------------
+# Rust
+# -----------------------------------------------------------------------------
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+# Cargo.lock – keep for binaries/apps or uncomment for pure libraries
+.cargo/credentials
+.cargo/credentials.toml
+# Fuzzing / profiling
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/coverage/
+*.profraw
+*.profdata
+flamegraph.svg
+perf.data*
+# Mutation testing
+mutants.out*/
+
+# -----------------------------------------------------------------------------
+# Node / JS (common in mixed repos, MCP servers, tooling)
+# -----------------------------------------------------------------------------
+node_modules/
+.pnpm-store/
+.yarn/*
+!.yarn/releases
+!.yarn/plugins
+.npm/
+.next/
+.nuxt/
+.turbo/
+.parcel-cache/
+.vite/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# -----------------------------------------------------------------------------
+# Claude / Claude Code
+# -----------------------------------------------------------------------------
+# Shared project config (.claude/settings.json, .claude/commands/, .claude/agents/,
+# .claude/skills/, CLAUDE.md, .mcp.json) is usually committed — only personal/local
+# state is ignored here.
+.claude/settings.local.json
+.claude/*.local.*
+.claude/todos/
+.claude/logs/
+.claude/cache/
+.claude/projects/
+.claude/statsig/
+.claude/shell-snapshots/
+.claude/ide/
+.claude/worktrees/
+CLAUDE.local.md
+.mcp.local.json
+*.local.mcp.json
+
+# -----------------------------------------------------------------------------
+# Other AI coding/slop agents & assistants
+# -----------------------------------------------------------------------------
+# Aider
+.aider*
+!.aider.conf.yml.example
+# Cursor (keep .cursor/rules if your team shares them)
+.cursor/*
+!.cursor/rules/
+.cursorignore.local
+# Continue
+.continue/
+# Codeium / Windsurf
+.codeium/
+.windsurf/*
+!.windsurf/rules/
+# GitHub Copilot local state
+.copilot/
+# OpenAI Codex CLI
+.codex/
+# Gemini CLI (keep GEMINI.md)
+.gemini/*
+!.gemini/settings.json
+# Cline / Roo
+.cline/
+.clinerules.local
+.roo/*
+!.roo/rules/
+# Sourcegraph Cody
+.cody/
+# Tabnine
+.tabnine/
+# Zed AI / assistant state
+.zed/*
+!.zed/settings.json
+# Goose / Amp / OpenHands / misc agent runtimes
+.goose/
+.amp/
+.openhands/
+.openhands_state/
+.agent/
+.agents/cache/
+.agent-cache/
+agent_runs/
+agent_workspace/
+# LLM / RAG artifacts
+.langchain/
+.langgraph_api/
+.chroma/
+chroma_db/
+.lancedb/
+*.faiss
+*.index
+.promptfoo/
+.deepeval/
+.ragas/
+# Local model weights (huge — use LFS or an artifact store instead)
+*.gguf
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.onnx
+models/
+.cache/huggingface/
+.ollama/
+
+# -----------------------------------------------------------------------------
+# Editors & IDEs
+# -----------------------------------------------------------------------------
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+*.code-workspace
+.history/
+.idea/
+*.iml
+*.iws
+*.ipr
+out/
+.fleet/
+*.swp
+*.swo
+*~
+*.bak
+*.tmp
+.netrwhist
+Session.vim
+Sessionx.vim
+tags
+.emacs.desktop*
+\#*\#
+.\#*
+*.sublime-workspace
+.helix/
+
+# -----------------------------------------------------------------------------
+# OS junk
+# -----------------------------------------------------------------------------
+# macOS
 .DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+.fseventsd
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+# Linux
+.directory
+.Trash-*
+.nfs*
+.fuse_hidden*
+
+# -----------------------------------------------------------------------------
+# Containers, infra & build systems
+# -----------------------------------------------------------------------------
+.terraform/
+*.tfstate
+*.tfstate.*
+.terraform.lock.hcl.bak
+crash.log
+.vagrant/
+docker-compose.override.yml
+.docker/
+.devcontainer/.env
+*.retry
+.ansible/
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+.direnv/
+result
+result-*
+
+# -----------------------------------------------------------------------------
+# Logs, temp & local data
+# -----------------------------------------------------------------------------
+logs/
+*.log.*
+tmp/
+temp/
+.tmp/
+.cache/
+*.pid
+*.seed
+*.pid.lock
+*.sqlite
+*.sqlite3
+*.db
+!migrations/**/*.db
+scratch/
+sandbox/
+*.orig
+*.rej
+
+# -----------------------------------------------------------------------------
+# Security / forensics work (optional, uncomment what applies)
+# -----------------------------------------------------------------------------
+# Evidence, samples, and captures should never land in a git repo.
+# evidence/
+exports/
 carving/
+# samples/
+# malware/
+# *.pcap
+# *.pcapng
+# *.E01
+# *.Ex01
+# *.dd
+# *.raw
+# *.vmem
+# *.mem
+# *.lime
+# *.dmp
+# *.vmdk
+# *.qcow2
+# *.ova
+# *.7z
+# *.zip
