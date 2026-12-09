@@ -1,6 +1,6 @@
 # carve_all
 
-Runs several file carvers over a raw disk image in one pass. It hashes the evidence before and after, and writes a report that explains how to trace each carved file back to its location in the image.
+Runs several file carvers over a raw disk image in one pass, or exports a volume's files by name with sleuthkit. It hashes the evidence before and after, and writes a report that explains how to trace each output file back to its location in the image.
 
 | Script | Target | Status |
 |---|---|---|
@@ -10,11 +10,11 @@ Runs several file carvers over a raw disk image in one pass. It hashes the evide
 
 ## How it works
 
-`carve_all_win.sh` has two modes.
+`carve_all_win.sh` has two carving modes and an export mode.
 
 **Volume mode** (default, or `-p <start sector>`) carves the free space inside an NTFS volume:
 
-1. Finds the largest NTFS partition, or uses the one given with `-p`. Other filesystems are refused; carve those with region mode.
+1. Finds the largest NTFS partition, or uses the one given with `-p`. Other filesystems are refused; export those with export mode or carve them with region mode.
 2. Extracts the volume's unallocated clusters with `blkls`, plus file slack with `-S`.
 3. Carves the extracted data with foremost, PhotoRec and scalpel.
 4. Runs bulk_extractor on the whole image.
@@ -27,12 +27,112 @@ Runs several file carvers over a raw disk image in one pass. It hashes the evide
 4. Carves the range with foremost, PhotoRec and scalpel.
 5. Runs bulk_extractor on the range, or with `-X` filters an earlier whole-image bulk_extractor run down to it.
 
-**Both modes** then:
+**Export mode** (`-E`, optionally with `-p <start sector>`) does not carve. It exports the files of one volume with their names and folders, verifies each one against the image, and records all of its metadata:
 
-- hash the image again and compare it with the starting hash (and with `-e`, if given)
-- hash every output file into `manifest.sha256`
-- list files carved more than once in `duplicates.txt`
-- write `REPORT.txt`
+1. Finds the largest NTFS partition, or uses the one given with `-p`. With `-p`, any filesystem sleuthkit can read is accepted, such as the FAT32 EFI partition.
+2. Lists every file and folder, deleted ones included, with `fls`. Writes a bodyfile and builds a UTC timeline from it with `mactime`.
+3. Exports every file with `icat`, using `-j` parallel workers. Allocated files go to `01_allocated/` and deleted files to `02_deleted/`. This includes NTFS alternate data streams (as `<file>:<stream>`) and the NTFS system files (`$MFT`, `$LogFile`, `$Secure:$SDS`, `$Extend/$UsnJrnl:$J` and so on). Only deleted files whose metadata still points at their data are exported. Their clusters may have been reused since, so check the content.
+4. **Verifies each file:** hashes it as it is read from the image and again after it is written, and checks its size against its metadata. The hashes go to `files.sha256`. A file that does not match the image makes the run exit with status 1.
+5. **Records the metadata:** runs `istat` on every file and folder. `03_filesystem/metadata.tsv` gets one row each, with the hashes, sizes and every timestamp in UTC at full precision: the four `$STANDARD_INFORMATION` times and the four from the first `$FILE_NAME`. `istat.txt` keeps the complete output, including flags, owner and security IDs and the attribute list.
+6. Gives each copy, and each folder, its original modified and accessed times.
+7. **Attaches the rest of the metadata to each copy and folder** as extended attributes (see below), then makes the copies read-only.
+8. With `-I`, packs everything into a verified ext4 image whose copies carry all four original times natively, and mounts it read-only (see [Export image](#export-image--i)).
+
+Not exported, but listed in `metadata.tsv` with the reason:
+- `$BadClus:$Bad`, which is sparse and as large as the volume
+- deleted names whose MFT entry another file has since reused
+- entries with no data attribute, such as NTFS's reserved MFT entries 16-23
+
+**Every mode** then:
+
+- hashes the evidence image again and compares it with the starting hash (and with `-e`, if given)
+- hashes every output file into `manifest.sha256`
+- lists files carved more than once in `duplicates.txt` (carving modes only)
+- writes `REPORT.txt`
+
+### Metadata on the copies
+
+On a mounted Linux filesystem a program can set only a file's modified and accessed times; the kernel sets the change and creation times itself (`-I` gets around this by writing them into the image before it is mounted). Everything else is written to each copy and folder as `user.*` extended attributes, which ext4, XFS and btrfs store with the file:
+
+| Attribute | Value |
+|---|---|
+| `user.forensic.si_created`, `si_modified`, `si_mft_modified`, `si_accessed` | the four `$STANDARD_INFORMATION` times (ISO 8601 UTC, full precision) |
+| `user.forensic.fn_created`, `fn_modified`, `fn_mft_modified`, `fn_accessed` | the four `$FILE_NAME` times |
+| `user.forensic.source_path` | original path in the volume, such as `\Users\alice\photo.jpg` |
+| `user.forensic.state`, `address` | allocated or deleted, and the MFT address |
+| `user.forensic.flags`, `security_id` | NTFS attributes (Hidden, System, Archive...) and security ID |
+| `user.forensic.sha256`, `verification` | the verified hash and result (files only) |
+| `user.forensic.image`, `image_sha256`, `volume_offset` | where the file came from |
+| `user.xdg.origin.url`, `user.xdg.referrer.url`, `user.forensic.zone_id` | download source, from the file's `Zone.Identifier` stream |
+| `user.xdg.comment` | one-line summary: state, original path, created and modified times |
+| `user.xdg.tags` | `deleted` for deleted files |
+
+The `user.xdg.*` names follow the freedesktop.org convention used by Linux browsers for downloads. View everything with `getfattr -d -m user. <file>` (package `attr`). Extended attributes survive copying only with `cp -a`, `rsync -X` or `tar --xattrs`, and only onto filesystems that support them. Zip files, FAT and exFAT drop them, but `metadata.tsv` always has the same data.
+
+### Export image (`-I`)
+
+With `-I`, the export is packed into `export.img`, an ext4 filesystem image, so the copies carry their original times natively:
+
+| ext4 field (`stat`) | Shown as | Original NTFS time |
+|---|---|---|
+| `crtime` | Birth, "Created" in file managers | Created |
+| `mtime` | Modify | Modified |
+| `atime` | Access | Accessed |
+| `ctime` | Change | MFT Modified (FAT has none, so Modified) |
+
+The `$FILE_NAME` times have no field left in ext4 and stay in the extended attributes and `metadata.tsv`. ext4 stores dates from 1901 to 2446; times outside that range are clamped on the copy and counted in `REPORT.txt`, with the true value kept in `metadata.tsv`.
+
+How it is built:
+
+1. `mke2fs -d` creates the image with the exported files, folders (empty ones included), extended attributes, `03_filesystem/` and `files.sha256` inside. No root is needed.
+2. `debugfs` writes each file's and folder's four times into the unmounted image, addressing every entry by inode number. Linux does not let a program set Birth or Change on a mounted filesystem, but the image is not mounted yet.
+3. `e2fsck` checks the image, and its SHA-256 goes into `REPORT.txt` and `manifest.sha256`.
+4. `udisksctl` attaches the image to a read-only loop device and mounts it with `ro,noexec,nosuid,nodev`, normally at `/media/<you>/<label>`, where it shows up as a drive in the file manager. The script then checks every file's hash against `files.sha256`, and every time and extended attribute against `metadata.tsv`, through the mount.
+5. `01_allocated/` and `02_deleted/` are kept next to the image. With `-D`, they are deleted at the end of the run, but only if the image was verified through the mount and the evidence image's hash still matches; otherwise `-D` is ignored and `REPORT.txt` says why. `-D` needs `-I` in export mode, since without the image the folders are the only copy.
+
+The script leaves the image mounted when it finishes. Because the loop device is read-only, viewing or hashing files changes nothing, not even accessed times, and the image's SHA-256 stays valid. The image is a single file, so it keeps its times and extended attributes when copied to any drive, including exFAT, NTFS or a network share.
+
+#### Mounting, unmounting and troubleshooting
+
+The commands below use `udisksctl`, which works without sudo in a desktop session. Replace `loopN` with the device the script reported, which is also in `REPORT.txt`.
+
+```bash
+# Unmount and release the loop device
+udisksctl unmount -b /dev/loopN && udisksctl loop-delete -b /dev/loopN
+
+# Mount it again later, read-only
+udisksctl loop-setup -r -f export.img                 # prints the /dev/loopN it used
+udisksctl mount -b /dev/loopN -o ro,noexec,nosuid,nodev
+
+# Find where it is mounted, or which loop device holds it
+losetup -j export.img
+findmnt -S /dev/loopN
+
+# Check the image before or after use
+sha256sum export.img                                   # compare with REPORT.txt
+e2fsck -fn export.img                                  # only while it is not mounted
+cd /media/$USER/<label> && sha256sum -c files.sha256   # every file, through the mount
+
+# See all four times and the extended attributes of a file
+stat <file>
+getfattr -d -m user. <file>                            # package attr
+```
+
+| Problem | What to do |
+|---|---|
+| `target is busy` when unmounting | A file manager window, open file or terminal is using the drive. Find it with `fuser -vm /media/$USER/<label>` and close it. If it must go now, `udisksctl unmount --force -b /dev/loopN` detaches it at once; this is safe because the image is read-only. |
+| `Not authorized` from udisksctl | udisks only allows this in a local desktop session. Over SSH, mount with sudo: `sudo mount -o ro,loop,noexec,nosuid,nodev export.img /mnt/case` and `sudo umount /mnt/case`. |
+| The desktop mounted it without `noexec` | Unmount it and mount it again with the `udisksctl mount ... -o` line above. |
+| `/dev/loopN` already exists after a crash or reboot | `losetup -j export.img` lists loop devices still holding the image; release each with `udisksctl loop-delete -b /dev/loopN`. |
+| "Created" is missing in the file manager | The file manager or mount method does not read birth times. Check with `stat <file>`, or read `user.forensic.si_created`. |
+| `-D` did not delete the exported folders | The image could not be mounted or did not verify, or the evidence hash changed. `REPORT.txt` gives the reason, and `03_filesystem/image_errors.txt` or `image_verify_errors.txt` the details. |
+
+### Which timestamps to trust
+
+The record is `metadata.tsv`, `istat.txt` and the exported, hash-verified `$MFT` and other NTFS system files. They hold every time at full precision, including the four `$FILE_NAME` times that no Linux file can carry. The copies' own timestamps are a convenience for browsing:
+
+- Without `-I`, the copies have the original modified and accessed times, but their change and creation times are the time of the export, and reading a copy on a normal read-write filesystem can reset its accessed time.
+- With `-I`, the copies in the mounted image show all four `$STANDARD_INFORMATION` times, and the read-only mount keeps them from changing.
 
 ## What it looks for
 
@@ -57,6 +157,13 @@ Runs several file carvers over a raw disk image in one pass. It hashes the evide
 # the bulk_extractor output from the first run
 ./carve_all_win.sh -i evidence.raw -o out/gap -r <start>:<count> \
     -X out/c_unalloc/04_bulk_extractor -e <sha256>
+
+# Allocated and deleted files of a volume, verified, with their metadata and a timeline
+./carve_all_win.sh -i evidence.raw -o out/c_files -E -p <start sector> -j 8 -e <sha256>
+
+# The same, packed into a verified ext4 image with the original times, mounted read-only;
+# -D deletes the exported folders once the image is verified
+./carve_all_win.sh -i evidence.raw -o out/c_files -E -I -D -p <start sector> -e <sha256>
 ```
 
 Run `mmls <image>` first to find partition starts and unallocated ranges, and `fsstat -o <start> <image>` to check what filesystem a partition holds.
@@ -64,23 +171,27 @@ Run `mmls <image>` first to find partition starts and unallocated ranges, and `f
 | Option | Meaning |
 |---|---|
 | `-i IMAGE` | Evidence image: raw/dd, or an affuse `.raw` view (required) |
-| `-o OUTDIR` | Output directory. It must be empty or not exist yet. Default: `./carve_<image>_<UTC timestamp>` |
+| `-o OUTDIR` | Output directory. It must be empty or not exist yet. Default: `./carve_<image>_<UTC timestamp>`, or `./export_<image>_<UTC timestamp>` with `-E` |
 | `-e SHA256` | Expected SHA-256 of the image |
-| `-p OFFSET` | Volume mode: start sector of an NTFS volume |
+| `-p OFFSET` | Volume and export modes: start sector of the volume. Volume mode accepts only NTFS |
+| `-E` | Export mode: export the volume's files instead of carving them |
+| `-I` | Export mode: pack the export into `export.img` with the original times, verify it, and mount it read-only |
 | `-r START:COUNT` | Region mode: sector range to carve |
 | `-X BE_DIR` | Region mode: filter this bulk_extractor output instead of running it again |
 | `-F` | Region mode: carve the range even if it holds no data |
 | `-b SECTOR_SIZE` | Bytes per sector (default 512; use 4096 for 4Kn disks) |
-| `-j THREADS` | bulk_extractor threads (default: all CPUs) |
+| `-j THREADS` | bulk_extractor threads, or export workers with `-E` (default: all CPUs) |
 | `-S` | Volume mode: also carve file slack |
 | `-B` | Skip bulk_extractor |
 | `-C` | Skip scalpel |
-| `-D` | Delete `00_extracted/` at the end, but only if the run succeeded and the image hash still matches |
+| `-D` | Delete `00_extracted/` at the end, but only if the run succeeded and the image hash still matches. With `-E -I`: delete `01_allocated/` and `02_deleted/` once `export.img` is verified and the image hash still matches |
 | `-h` / `-V` | Show help or the version |
 
-Exit status: `0` success, `1` error, `2` the image's hash did not match, `130` interrupted.
+Exit status: `0` success, `1` error (or, in export mode, an exported file that does not match the image data), `2` the image's hash did not match, `130` interrupted.
 
 ## Output
+
+Carving modes:
 
 ```
 OUTDIR/
@@ -98,6 +209,40 @@ OUTDIR/
 └── 05_sigfind/           region mode: boot_sectors.tsv
 ```
 
+Export mode:
+
+```
+OUTDIR/
+├── REPORT.txt            summary, verification counts, and steps for mapping files back to the image
+├── carve.log             full run log
+├── files.sha256          SHA-256 of every exported file (sha256sum -c files.sha256)
+├── manifest.sha256       hash of every output file (its own hash is in manifest.sha256.sha256)
+├── 01_allocated/         allocated files and streams, in their original folders (read-only)
+├── 02_deleted/           recoverable deleted files; those whose folder is gone are under $OrphanFiles/
+├── export.img            with -I: ext4 image of 01_allocated/, 02_deleted/, 03_filesystem/ and files.sha256;
+│                         with -D, 01_allocated/ and 02_deleted/ are deleted once the image is verified
+└── 03_filesystem/
+    ├── metadata.tsv      one row per file, stream and folder: status, hashes, sizes, all timestamps, flags, security ID
+    ├── istat.txt         full istat output for every file and folder
+    ├── fls.txt           every entry with its metadata address
+    ├── export_errors.tsv icat errors, if any
+    ├── xattr_errors.tsv  extended attributes that could not be set, if any
+    ├── image_errors.txt  with -I: problems building or stamping the image, if any
+    ├── image_verify_errors.txt  with -I: mismatches found when checking the mounted image, if any
+    ├── fsstat.txt
+    ├── bodyfile.txt      fls bodyfile
+    └── timeline.csv      mactime timeline (UTC)
+```
+
+In `metadata.tsv`, `status` is one of:
+- `verified`: both hashes and the sizes match
+- `size-mismatch`: the hashes match, but the image gave a different number of bytes than the metadata states (seen with deleted files)
+- `read-error`: icat reported an error (in `export_errors.tsv`), and the copy holds what could be read
+- `FAILED`: the copy differs from the image data (write error or full disk)
+- `folder`, or `not exported: <reason>`
+
+When two entries have the same path, such as two deleted copies of a file, the second is exported with `~<address>` before its extension.
+
 A file named `INCOMPLETE` stays in the output directory if a run fails or is interrupted.
 
 To check the output later, run these from inside the output directory. The paths in both files are relative, so this still works after the directory is moved or copied.
@@ -114,12 +259,16 @@ In region mode, if the region holds no data but bulk_extractor (or the `-X` filt
 
 Debian or Ubuntu. Install with `sudo apt install <package>`.
 
-- Required: `sleuthkit`, `foremost`, `testdisk` (for PhotoRec), `coreutils`
-- Optional: `scalpel`, `bulk-extractor`, `ent` (for the entropy map)
+- Carving modes: `sleuthkit`, `foremost`, `testdisk` (for PhotoRec), `coreutils`. Optional: `scalpel`, `bulk-extractor`, `ent` (for the entropy map).
+- Export mode: `sleuthkit` (which brings `perl`, used for extended attributes) and `coreutils`. Optional: `util-linux` (for `fallocate`, to store large zero-filled files sparse).
+- Export image (`-I`): also `e2fsprogs`, installed on every Debian and Ubuntu system, and `udisks2` to mount the image, which desktop installs include.
+- To view extended attributes: `attr` (for `getfattr`).
 
 ## Notes
 
 - **Run as your normal user, not with sudo.** Root cannot read an affuse mount made by a normal user unless it was mounted with `-o allow_root`.
 - **scalpel runs only on x86_64.** The Debian/Ubuntu ARM64 build exits without carving anything, so on ARM the script skips it and says so in the log and report. PhotoRec still finds KeePass databases there.
-- **Make sure there is enough disk space.** Volume mode copies all of the volume's free space into `00_extracted/`, so `OUTDIR` needs room for it.
-- **Carved files have no names or timestamps.** If a region turns out to hold a filesystem, list its files with `fls -r -p -o <start> <image>` and recover them with `tsk_recover` before or alongside carving.
+- **Make sure there is enough disk space.** Volume mode copies all of the volume's free space into `00_extracted/`, and export mode copies every file on the volume, so `OUTDIR` needs room for them. Export mode warns if there is less free space than the size of the volume. Large exported files with long runs of zeros, such as `$UsnJrnl:$J`, are stored sparse. With `-I`, the image needs about as much space again as the export, until `-D` removes the exported folders; the script checks before building it and keeps the folders only if there is not enough room.
+- **Export mode starts one `icat` and one `istat` per file.** In testing that took about 15 ms per file with `-j 4`, so a volume with 300,000 files takes over an hour. Raise `-j` on machines with more cores.
+- **Alternate data streams are exported as `<file>:<stream>`.** Windows does not allow `:` in file names, so move exports to Windows inside an archive, or as the `-I` image.
+- **Carved files have no names or timestamps.** If a region turns out to hold a filesystem, export its files with export mode (`-E -p <start>`) before or alongside carving.
