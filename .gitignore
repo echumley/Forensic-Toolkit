@@ -353,7 +353,8 @@ sandbox/
 # evidence/
 exports/
 carving/
-# samples/
+carve_all_run_*/
+# samples
 # malware/
 # *.pcap
 # *.pcapng
