@@ -204,6 +204,26 @@ tool_version() {   # first line of a tool's version output that matches $1
   grep -m1 -i -- "$pattern" <<< "$out" || echo unknown
 }
 
+vnum() {   # the first version number in a tool's output, e.g. 4.12.1
+  local out v
+  out="$("$@" 2>&1 || true)"
+  v="$(grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)*' <<< "$out" | head -1 || true)"
+  printf '%s' "${v:-unknown}"
+}
+
+tool_versions() {   # the versions of the tools this run can use, for the reports
+  V_TSK="$(vnum mmls -V)" V_CORE="$(vnum sha256sum --version)"
+  V_FM="" V_PR="" V_SC="" V_BE="" V_PERL="" V_E2FS="" V_UTIL="" V_DIFF=""
+  if have foremost; then V_FM="$(vnum foremost -V)"; fi
+  if have photorec; then V_PR="$(vnum photorec /version)"; fi
+  if have scalpel; then V_SC="$(vnum scalpel -V)"; fi
+  if have bulk_extractor; then V_BE="$(vnum bulk_extractor -V)"; fi
+  if have perl; then V_PERL="$(vnum perl -e 'print "$^V\n"')"; fi
+  if have mke2fs; then V_E2FS="$(vnum mke2fs -V)"; fi
+  if have fallocate; then V_UTIL="$(vnum fallocate --version)"; fi
+  if have cmp; then V_DIFF="$(vnum cmp --version)"; fi
+}
+
 debug() {   # with -v, a DEBUG line in the log
   if (( VERBOSE )); then printf '%s DEBUG %s\n' "$(date -u +%T)" "$*"; fi
 }
@@ -1783,6 +1803,86 @@ report_export() {
   echo "    short and ends in ~L<n> before its extension; fs_path keeps the original."
 }
 
+tool_line() {   # one row of the "Tools used" section: name and version, then what it did
+  printf '  %-24s %s\n' "$1" "$2"
+  shift 2
+  local more
+  for more in "$@"; do printf '  %-24s %s\n' "" "$more"; done
+}
+
+report_tools() {   # which tools did what in this step, with their versions
+  local -a used=("sleuthkit $V_TSK")
+  local carvers=1 fm_note=""
+  if [[ "$MODE" == "region" ]] && (( SKIP_CARVING )); then carvers=0; fi
+  if [[ "$MODE" != "export" ]] && (( carvers )); then
+    used+=("foremost $V_FM" "PhotoRec $V_PR")
+    if (( DO_SCALPEL )); then used+=("scalpel $V_SC"); fi
+  fi
+  if [[ "$MODE" == "region" ]] && (( HAVE_ENT )); then used+=("ent"); fi
+  if [[ "${BE_NOTE:-}" == run* ]]; then used+=("bulk_extractor $V_BE"); fi
+  if [[ "$MODE" == "export" ]] && have perl; then used+=("perl $V_PERL"); fi
+  if [[ "$MODE" == "export" && -n "${IMG_SHA:-}" ]]; then used+=("e2fsprogs $V_E2FS"); fi
+  used+=("coreutils $V_CORE")
+  echo "Tools used        : $(join_list "${used[@]}")"
+  case "$MODE" in
+    volume)
+      tool_line "sleuthkit $V_TSK" "mmls and fsstat: found the volume, its filesystem and data unit size" \
+        "blkls: copied out its unallocated $( [[ "$UNIT" == "$CLUSTER" ]] && echo clusters || echo sectors ) into unalloc.blkls" \
+        "$(if (( DO_SLACK )); then echo "blkls -s: copied out its file slack into slack.blkls"; fi)" ;;
+    region)
+      tool_line "sleuthkit $V_TSK" "$(if (( HAVE_SIGFIND )); then echo "sigfind: searched the region for boot sectors (0x55AA at byte 510)"; else echo "sigfind: not installed, no boot sector search"; fi)"
+      if (( HAVE_ENT )); then
+        tool_line "ent" "entropy of each $(( CHUNK / 1024 / 1024 )) MiB chunk; od and cmp told all-zero and fill chunks apart"
+      else
+        tool_line "ent" "not installed, so no entropy map"
+      fi ;;
+    export)
+      tool_line "sleuthkit $V_TSK" "fsstat: filesystem details (fsstat.txt)" \
+        "fls: every file and folder, deleted ones included (fls.txt, bodyfile.txt)" \
+        "istat: each entry's metadata and timestamps (istat.txt, metadata.tsv)" \
+        "icat: each file's data, read straight from the image" \
+        "$(if (( HAVE_MACTIME )); then echo "mactime: the timeline (timeline.csv)"; else echo "mactime: not installed, no timeline"; fi)" ;;
+  esac
+  if [[ "$MODE" != "export" ]]; then
+    if (( ! carvers )); then
+      tool_line "carvers" "foremost, PhotoRec and scalpel not run: the region holds no data"
+    else
+      if [[ -n "${CARVE_FAILED[$OUT_FM]:-}" ]]; then fm_note=" (exited non-zero; see carve.log)"; fi
+      tool_line "foremost $V_FM" "built-in file types, checked at the start of each ${FM_FLAGS[2]:-$SECTOR}-byte unit$fm_note" \
+        "$(if [[ "$MODE" == "volume" ]] && (( DO_SLACK )); then echo "the same on slack.blkls, at every byte offset"; fi)"
+      tool_line "PhotoRec $V_PR" "all known formats, paranoid mode, the whole of the data$( [[ -n "${CARVE_FAILED[$OUT_PR]:-}" ]] && echo ' (exited non-zero; see carve.log)')"
+      if (( DO_SCALPEL )); then
+        tool_line "scalpel $V_SC" "custom signatures: KeePass databases, private keys, BitLocker headers (scalpel_custom.conf)"
+      else
+        tool_line "scalpel" "not run: $SCALPEL_NOTE"
+      fi
+    fi
+    case "${BE_NOTE:-not run}" in
+      run*)      tool_line "bulk_extractor $V_BE" "$BE_NOTE: emails, URLs, domains and other features" ;;
+      filtered*) tool_line "bulk_extractor" "not run again: an earlier run's output, $BE_NOTE (filtered with awk)" ;;
+      *)         tool_line "bulk_extractor" "not run (skipped with -B, or not installed)" ;;
+    esac
+  fi
+  if [[ "$MODE" == "export" ]]; then
+    tool_line "coreutils $V_CORE" "sha256sum: each file as icat read it and again once written, and the image" \
+      "touch: each copy's original modified and accessed times; chmod: copies made read-only"
+    if (( ${DIG_HOLES:-0} )); then tool_line "util-linux $V_UTIL" "fallocate --dig-holes: in copies of 64 MiB or more, long runs of zeros stored sparse"; fi
+    if (( ${N_LINKED:-0} )); then tool_line "ln (coreutils)" "other names of a file (NTFS hard links) linked to its one copy"; fi
+    if have perl; then tool_line "perl $V_PERL" "setxattr: each copy's metadata as user.* extended attributes"; fi
+    if [[ -n "${IMG_SHA:-}" ]]; then
+      tool_line "e2fsprogs $V_E2FS" "mke2fs -d: built export.img; debugfs: wrote the original times into it; e2fsck: checked it"
+      if [[ -n "${MOUNTPOINT:-}" ]]; then
+        tool_line "udisksctl" "attached and mounted export.img read-only; it was verified through the mount"
+      else
+        tool_line "udisksctl" "not used, so export.img was not mounted or verified through a mount: ${MOUNT_NOTE#not mounted: }"
+      fi
+    fi
+  else
+    tool_line "coreutils $V_CORE" "sha256sum: the image, the data the carvers read, and every output file$( [[ "$MODE" == "region" ]] && echo '; dd: copied the region out')"
+    if (( ${N_DEDUP:-0} )); then tool_line "diffutils $V_DIFF, ln" "cmp: identical carved files confirmed byte for byte; ln: stored once as hard links"; fi
+  fi
+}
+
 write_report() {
   local title="Forensic carving report"
   if [[ "$MODE" == "export" ]]; then title="Forensic export report"; fi
@@ -1833,6 +1933,8 @@ write_report() {
     else
       report_carving
     fi
+    echo
+    report_tools | grep -v '^ *$'
     echo
     echo "Output manifest   : manifest.sha256 (hashed in manifest.sha256.sha256)"
     if (( VERBOSE )); then
@@ -2088,6 +2190,7 @@ step_results() {   # the main results of one step, from its REPORT.txt
     /^Verification  / || /^Shortened names/ { print; next }
     /^Duplicate groups/ && $4 != "0"    { print; next }
     /^(Stored once|Hard links) /        { print; next }
+    /^Tools used /                      { print; next }
     /^Exported folders .*ignored/       { print; next }
     /^    (NTFS|exFAT|FAT32|FAT12\/16|BitLocker) +region sector/ { print "Boot sector: " substr($0, 5); next }
     /holds no data/                     { print; next }
@@ -2355,6 +2458,9 @@ write_all_report() {
     echo "                    (hashed before the first step and after the last; the steps rely on these)"
     echo "Carved output     : $ALL_ROOT/carved/"
     echo "Extracted files   : $ALL_ROOT/extracted/"
+    echo "Tool versions     : sleuthkit $V_TSK, foremost ${V_FM:-not installed}, PhotoRec ${V_PR:-not installed},"
+    echo "                    scalpel ${V_SC:-not installed}, bulk_extractor ${V_BE:-not installed}, coreutils $V_CORE"
+    echo "                    (each step's REPORT.txt lists the tools it used and what each did)"
     echo
     report_findings
     echo
@@ -2485,6 +2591,7 @@ main() {
   parse_args "$@"
   validate_args
   check_requirements
+  tool_versions
   prepare_output
   trap on_signal INT TERM
 

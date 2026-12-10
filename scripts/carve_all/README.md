@@ -32,7 +32,7 @@ Nothing is stored twice:
 
 - **Summary of findings:** the partitions and their filesystems and labels; hidden filesystems found in unallocated space; files exported (allocated and deleted, with verification counts); files carved (how many, how many distinct, by type); bulk_extractor's feature counts; and what was stored once.
 - **Disk layout:** every part of the disk in order, including the partition table structures and the unallocated gaps, each with its size, filesystem and label, what was done with it (files exported, free space carved, both, or carved as raw space), why, and the results of the steps that did it. Under each range carved as raw space, every boot sector found in it is listed with what it turned out to be: a filesystem whose files were exported, a backup boot sector, BitLocker, or a boot sector with nothing readable behind it.
-- **How it was found:** the method and tools behind each kind of step.
+- **How it was found:** the method and tools behind each kind of step, with the tool versions in the report's header, and each step's tools under that step.
 - The steps in the order they ran, the partition table as `mmls` read it, and how to check the output against the manifests.
 
 Everything an `-A` run writes is listed, with its SHA-256, in `carve_all_run_<UTC timestamp>.sha256` next to `carved/` and `extracted/`: every carved and exported file (each name of a hard-linked file included), every step's reports and logs, and the run folder with its log and debug trace, which are closed before the list is written. The exported and carved files' hashes are the ones the steps took (an exported file's as it was written), so nothing large is read again. Check the whole run from `OUTDIR`:
@@ -80,7 +80,7 @@ Not exported, but listed in `metadata.tsv` with the reason:
 - hashes the evidence image again and compares it with the starting hash (and with `-e`, if given)
 - hashes every output file into `manifest.sha256`
 - lists files carved more than once in `duplicates.txt`, and stores each of them once (carving modes only; see [Stored once](#stored-once))
-- writes `REPORT.txt`
+- writes `REPORT.txt`, including a "Tools used" section: each tool and its version, and what it did in this run (or why it did not run)
 - with `-v`, writes `debug/`: a timestamped trace of every command, the machine and tool details, and the time each step took (see [Verbose mode](#verbose-mode--v))
 
 ### Metadata on the copies
