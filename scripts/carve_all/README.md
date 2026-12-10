@@ -1,4 +1,4 @@
-# carve_all
+# carve_all Scripts
 
 Runs several file carvers over a raw disk image in one pass, or exports a volume's files by name with sleuthkit. It hashes the evidence before and after, and writes a report that explains how to trace each output file back to its location in the image.
 
@@ -32,7 +32,7 @@ Runs several file carvers over a raw disk image in one pass, or exports a volume
 1. Finds the largest NTFS partition, or uses the one given with `-p`. With `-p`, any filesystem sleuthkit can read is accepted, such as the FAT32 EFI partition.
 2. Lists every file and folder, deleted ones included, with `fls`. Writes a bodyfile and builds a UTC timeline from it with `mactime`.
 3. Exports every file with `icat`, using `-j` parallel workers. Allocated files go to `01_allocated/` and deleted files to `02_deleted/`. This includes NTFS alternate data streams (as `<file>:<stream>`) and the NTFS system files (`$MFT`, `$LogFile`, `$Secure:$SDS`, `$Extend/$UsnJrnl:$J` and so on). Only deleted files whose metadata still points at their data are exported. Their clusters may have been reused since, so check the content.
-4. **Verifies each file:** hashes it as it is read from the image and again after it is written, and checks its size against its metadata. The hashes go to `files.sha256`. A file that does not match the image makes the run exit with status 1.
+4. **Verifies each file:** hashes it as it is read from the image and again after it is written, and checks its size against its metadata. The hashes go to `files.sha256`. A file that could not be written, or does not match the image, makes the run exit with status 1.
 5. **Records the metadata:** runs `istat` on every file and folder. `03_filesystem/metadata.tsv` gets one row each, with the hashes, sizes and every timestamp in UTC at full precision: the four `$STANDARD_INFORMATION` times and the four from the first `$FILE_NAME`. `istat.txt` keeps the complete output, including flags, owner and security IDs and the attribute list.
 6. Gives each copy, and each folder, its original modified and accessed times.
 7. **Attaches the rest of the metadata to each copy and folder** as extended attributes (see below), then makes the copies read-only.
@@ -49,6 +49,7 @@ Not exported, but listed in `metadata.tsv` with the reason:
 - hashes every output file into `manifest.sha256`
 - lists files carved more than once in `duplicates.txt` (carving modes only)
 - writes `REPORT.txt`
+- with `-v`, writes `debug/`: a timestamped trace of every command, the machine and tool details, and the time each step took (see [Verbose mode](#verbose-mode--v))
 
 ### Metadata on the copies
 
@@ -185,9 +186,36 @@ Run `mmls <image>` first to find partition starts and unallocated ranges, and `f
 | `-B` | Skip bulk_extractor |
 | `-C` | Skip scalpel |
 | `-D` | Delete `00_extracted/` at the end, but only if the run succeeded and the image hash still matches. With `-E -I`: delete `01_allocated/` and `02_deleted/` once `export.img` is verified and the image hash still matches |
+| `-v` | Verbose: also write `debug/` with a trace of every command, the environment, step timings and the carvers' console output |
 | `-h` / `-V` | Show help or the version |
 
-Exit status: `0` success, `1` error (or, in export mode, an exported file that does not match the image data), `2` the image's hash did not match, `130` interrupted.
+### Verbose mode (`-v`)
+
+`-v` changes nothing in the results. It adds a `debug/` folder to the output directory with what is needed to work out what happened in a run:
+
+| File | Contents |
+|---|---|
+| `trace.log` | Every command the script ran, with its arguments, a microsecond timestamp, and the function and line it came from (bash `set -x`). Export mode's per-file workers are not traced, since that would be millions of lines; their results are in `metadata.tsv`. |
+| `environment.txt` | Command line, script hash, OS, kernel, bash, awk and perl versions, package versions, where each tool was found, CPUs, memory, limits, locale, the filesystems holding the image and the output (with free space and the longest file name allowed), and `mmls` of the image |
+| `timings.tsv` | Seconds spent in each step |
+| `foremost.out`, `photorec.out`, `scalpel.out`, `bulk_extractor.out` | Each tool's console output, which is otherwise discarded |
+
+`carve.log` also gets a `DEBUG` line for each step's duration, and one for any command that fails, with its exit status and line number. `debug/` is not in `manifest.sha256`, because the trace keeps growing until the script exits. The trace stays small in the carving modes. In export mode it grows by a few lines per folder, so expect tens of MB for a full Windows volume.
+
+To send a run to someone for review without the recovered files themselves (the reports, logs, metadata and `debug/` only):
+
+```bash
+cd <parent of the output directories>
+find <outdir> [<outdir> ...] -type f \( -path '*/debug/*' -o -name REPORT.txt -o -name carve.log \
+    -o -name 'manifest.sha256*' -o -name duplicates.txt -o -name entropy_map.tsv -o -name audit.txt \
+    -o -name photorec.log -o -name report.xml -o -path '*/05_sigfind/*' -o -path '*/03_filesystem/*' \
+    -o -name files.sha256 -o -name INCOMPLETE -o -name scalpel_custom.conf \) -print0 \
+  | tar --null -T - -czf carve_results.tar.gz
+```
+
+The bundle still holds case data: file names, paths, user names and URLs from `metadata.tsv`, `fls.txt` and the timeline. Share it accordingly.
+
+Exit status: `0` success, `1` error (or, in export mode, an exported file that could not be written or does not match the image data), `2` the image's hash did not match, `130` interrupted.
 
 ## Output
 
@@ -206,7 +234,8 @@ OUTDIR/
 ├── 02_photorec/
 ├── 03_scalpel/
 ├── 04_bulk_extractor/
-└── 05_sigfind/           region mode: boot_sectors.tsv
+├── 05_sigfind/           region mode: boot_sectors.tsv
+└── debug/                with -v: trace.log, environment.txt, timings.tsv, tool output
 ```
 
 Export mode:
@@ -221,11 +250,13 @@ OUTDIR/
 ├── 02_deleted/           recoverable deleted files; those whose folder is gone are under $OrphanFiles/
 ├── export.img            with -I: ext4 image of 01_allocated/, 02_deleted/, 03_filesystem/ and files.sha256;
 │                         with -D, 01_allocated/ and 02_deleted/ are deleted once the image is verified
+├── debug/                with -v: trace.log, environment.txt, timings.tsv
 └── 03_filesystem/
     ├── metadata.tsv      one row per file, stream and folder: status, hashes, sizes, all timestamps, flags, security ID
     ├── istat.txt         full istat output for every file and folder
     ├── fls.txt           every entry with its metadata address
-    ├── export_errors.tsv icat errors, if any
+    ├── export_errors.tsv icat read errors and write errors, if any
+    ├── shortened_names.tsv  names too long for the output filesystem, with the shortened path used, if any
     ├── xattr_errors.tsv  extended attributes that could not be set, if any
     ├── image_errors.txt  with -I: problems building or stamping the image, if any
     ├── image_verify_errors.txt  with -I: mismatches found when checking the mounted image, if any
@@ -238,10 +269,13 @@ In `metadata.tsv`, `status` is one of:
 - `verified`: both hashes and the sizes match
 - `size-mismatch`: the hashes match, but the image gave a different number of bytes than the metadata states (seen with deleted files)
 - `read-error`: icat reported an error (in `export_errors.tsv`), and the copy holds what could be read
-- `FAILED`: the copy differs from the image data (write error or full disk)
+- `write-error`: the copy could not be written (full disk, or a name the output filesystem refused); details in `export_errors.tsv`
+- `FAILED`: the copy was written but differs from the image data
 - `folder`, or `not exported: <reason>`
 
 When two entries have the same path, such as two deleted copies of a file, the second is exported with `~<address>` before its extension.
+
+A name longer than the output filesystem allows is cut short and ends in `~L<n>` before its extension. The limit is 255 bytes on ext4, XFS and btrfs, but only 143 bytes in an eCryptfs-encrypted home folder, and NTFS names in other alphabets can pass 255 bytes in UTF-8. Long Windows names such as `WinSxS\Backup` files and `Recent\*.lnk` shortcuts hit the 143-byte limit. `shortened_names.tsv` lists each original path with the path it was exported to, and the `fs_path` column of `metadata.tsv` keeps the original.
 
 A file named `INCOMPLETE` stays in the output directory if a run fails or is interrupted.
 
@@ -269,6 +303,7 @@ Debian or Ubuntu. Install with `sudo apt install <package>`.
 - **Run as your normal user, not with sudo.** Root cannot read an affuse mount made by a normal user unless it was mounted with `-o allow_root`.
 - **scalpel runs only on x86_64.** The Debian/Ubuntu ARM64 build exits without carving anything, so on ARM the script skips it and says so in the log and report. PhotoRec still finds KeePass databases there.
 - **Make sure there is enough disk space.** Volume mode copies all of the volume's free space into `00_extracted/`, and export mode copies every file on the volume, so `OUTDIR` needs room for them. Export mode warns if there is less free space than the size of the volume. Large exported files with long runs of zeros, such as `$UsnJrnl:$J`, are stored sparse. With `-I`, the image needs about as much space again as the export, until `-D` removes the exported folders; the script checks before building it and keeps the folders only if there is not enough room.
-- **Export mode starts one `icat` and one `istat` per file.** In testing that took about 15 ms per file with `-j 4`, so a volume with 300,000 files takes over an hour. Raise `-j` on machines with more cores.
+- **Export mode starts one `icat` and one `istat` per file.** In testing that took 15 to 30 ms per file with `-j 4`, depending on the disks: a Windows 11 volume with 246,000 entries took just under two hours. Raise `-j` on machines with more cores.
+- **Long file names are shortened to fit the output filesystem.** NTFS allows 255 characters, which can be more than the 255 bytes Linux allows, and an eCryptfs-encrypted home folder allows only 143 bytes. Such names end in `~L<n>` and are listed in `03_filesystem/shortened_names.tsv`. Put the output on a plain ext4, XFS or btrfs disk to keep them whole where possible.
 - **Alternate data streams are exported as `<file>:<stream>`.** Windows does not allow `:` in file names, so move exports to Windows inside an archive, or as the `-I` image.
 - **Carved files have no names or timestamps.** If a region turns out to hold a filesystem, export its files with export mode (`-E -p <start>`) before or alongside carving.

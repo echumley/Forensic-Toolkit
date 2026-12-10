@@ -6,9 +6,9 @@
 # SYNOPSIS
 #   carve_all_win.sh -i IMAGE [-o OUTDIR] [-e SHA256] [-b SECTOR_SIZE]
 #                    [-p OFFSET | -r START:COUNT [-X BE_DIR] [-F]]
-#                    [-j THREADS] [-S] [-B] [-C] [-D]
+#                    [-j THREADS] [-S] [-B] [-C] [-D] [-v]
 #   carve_all_win.sh -i IMAGE -E [-p OFFSET] [-o OUTDIR] [-e SHA256]
-#                    [-b SECTOR_SIZE] [-j THREADS] [-I]
+#                    [-b SECTOR_SIZE] [-j THREADS] [-I] [-D] [-v]
 #   carve_all_win.sh -h | -V
 #
 # DESCRIPTION
@@ -44,6 +44,11 @@
 #   output files back to image offsets. The carving modes also list duplicate
 #   carves. A file named INCOMPLETE stays in the output directory if the run
 #   does not finish.
+#
+#   With -v, debug/ in the output directory holds what is needed to
+#   troubleshoot a run: trace.log (every command, timestamped),
+#   environment.txt, timings.tsv and each carver's console output. It is
+#   not part of manifest.sha256, since the trace runs to the last line.
 #
 #   In the carving modes, the data the carvers read (unallocated clusters,
 #   slack or the region) is kept in 00_extracted/ unless -D is given. It is a
@@ -82,13 +87,18 @@
 #                   and the image hash still matches. With -E -I: delete
 #                   01_allocated/ and 02_deleted/ once export.img is verified
 #                   and the image hash still matches
+#   -v              verbose: also write debug/ in the output directory, with
+#                   a timestamped trace of every command the script runs,
+#                   the machine, tool and filesystem details, the time each
+#                   step took and the carvers' console output
 #   -h              show this help
 #   -V              show the version
 #
 # EXIT STATUS
 #   0    success
 #   1    usage error, missing tool or failed step, or (export mode) an
-#        exported file that does not match the image data
+#        exported file that could not be written or does not match the
+#        image data
 #   2    image hash mismatch (against -e, or changed during the run)
 #   130  interrupted
 #
@@ -114,7 +124,7 @@
 
 set -euo pipefail
 
-readonly VERSION="1.1.0"
+readonly VERSION="1.1.1"
 readonly CHUNK="${CHUNK_BYTES:-$((256 * 1024 * 1024))}"   # entropy map chunk size in bytes
 readonly PHOTOREC_UNIT=512                                 # PhotoRec's f<N> names count 512-byte units
 readonly EXPORT_CHUNK=200                                  # export mode: worklist entries per worker job
@@ -124,11 +134,14 @@ IMAGE="" OUTBASE="" OFFSET="" EXPECTED="" REGION="" BE_EXISTING=""
 THREADS="$(nproc 2>/dev/null || echo 4)"
 SECTOR=512
 DO_SLACK=0 DO_BE=1 DO_SCALPEL=1 FORCE=0 DO_DELETE=0 DO_EXPORT=0 DO_IMAGE=0
+VERBOSE=0 DEBUG_DIR=""
+ARGS=()            # the command line, for debug/environment.txt
 HAVE_ENT=0 HAVE_SIGFIND=0 HAVE_MACTIME=0
 NODATA=""         # set when a region holds no data, for the log and report
 ARCH="$(uname -m)"
 SCALPEL_NOTE=""    # why scalpel did not run, for the log and report
 SKIPPED=()         # optional tools that are not installed
+declare -A CARVE_FAILED=()   # output directories of carvers that exited non-zero
 
 # ---------------------------------------------------------------- helpers
 
@@ -154,6 +167,23 @@ tool_version() {   # first line of a tool's version output that matches $1
   grep -m1 -i -- "$pattern" <<< "$out" || echo unknown
 }
 
+debug() {   # with -v, a DEBUG line in the log
+  if (( VERBOSE )); then printf '%s DEBUG %s\n' "$(date -u +%T)" "$*"; fi
+}
+
+tool_out() {   # where a tool's console output goes: debug/<name>.out with -v, else nowhere
+  if (( VERBOSE )); then printf '%s/%s.out' "$DEBUG_DIR" "$1"; else printf '/dev/null'; fi
+}
+
+timed() {   # runs "$@"; with -v, logs how long it took and adds it to debug/timings.tsv
+  local start=$SECONDS
+  "$@"
+  if (( VERBOSE )); then
+    printf '%s\t%d\n' "$1" $(( SECONDS - start )) >> "$DEBUG_DIR/timings.tsv"
+    debug "$1 took $(( SECONDS - start )) s."
+  fi
+}
+
 on_signal() {
   warn "Interrupted. Output in ${OUTBASE:-the output directory} is incomplete."
   exit 130
@@ -163,7 +193,7 @@ on_signal() {
 
 parse_args() {
   local opt
-  while getopts ":i:o:p:e:r:X:j:b:SBCDEFIhV" opt; do
+  while getopts ":i:o:p:e:r:X:j:b:SBCDEFIvhV" opt; do
     case "$opt" in
       i) IMAGE="$OPTARG" ;;
       o) OUTBASE="$OPTARG" ;;
@@ -180,6 +210,7 @@ parse_args() {
       E) DO_EXPORT=1 ;;
       F) FORCE=1 ;;
       I) DO_IMAGE=1 ;;
+      v) VERBOSE=1 ;;
       h) usage 0 ;;
       V) echo "carve_all_win.sh $VERSION"; exit 0 ;;
       :) warn "Option -$OPTARG needs a value."; usage 1 ;;
@@ -308,6 +339,7 @@ prepare_output() {
   BODYFILE="$FSDIR/bodyfile.txt"
   META="$FSDIR/metadata.tsv"
   EXPORT_ERRORS="$FSDIR/export_errors.tsv"
+  SHORTENED="$FSDIR/shortened_names.tsv"
   FILE_HASHES="$OUTBASE/files.sha256"
   EXPORT_WORK="$OUTBASE/.export_work"
   IMG="$OUTBASE/export.img"
@@ -316,6 +348,65 @@ prepare_output() {
 
   # tee ignores INT/TERM so an interrupted run still gets its last lines logged.
   exec > >(trap '' INT TERM; exec tee -a "$LOG") 2>&1
+  if (( VERBOSE )); then start_debug; fi
+}
+
+start_debug() {   # -v: trace every command into debug/trace.log, and log failing commands
+  DEBUG_DIR="$OUTBASE/debug"
+  mkdir -p "$DEBUG_DIR"
+  printf 'step\tseconds\n' > "$DEBUG_DIR/timings.tsv"
+  exec {TRACE_FD}>> "$DEBUG_DIR/trace.log"
+  BASH_XTRACEFD=$TRACE_FD
+  # EPOCHREALTIME (bash 5) timestamps each traced command without starting a process.
+  # shellcheck disable=SC2016   # expanded when each line is traced
+  PS4='+ ${EPOCHREALTIME:-$SECONDS} ${FUNCNAME[0]:-main}:${LINENO}: '
+  set -E   # functions and subshells inherit the ERR trap
+  # shellcheck disable=SC2016   # expanded when the trap runs
+  trap 'DEBUG_RC=$?; printf "%s DEBUG command failed with status %s at line %s: %s\n" "$(date -u +%T)" "$DEBUG_RC" "$LINENO" "$BASH_COMMAND" >&2' ERR
+  set -x
+}
+
+env_section() {   # a titled section of debug/environment.txt; never fails
+  printf '\n== %s\n' "$1"
+  shift
+  "$@" 2>&1 || printf '(exit status %s)\n' "$?"
+}
+
+write_environment() {   # -v: the machine, tools and filesystems, for troubleshooting a run
+  local t
+  {
+    env_section "command line" printf '%q ' "$0" "${ARGS[@]}"
+    echo
+    env_section "script" sha256sum "$0"
+    env_section "date" date -u
+    env_section "kernel" uname -a
+    env_section "os-release" cat /etc/os-release
+    env_section "user" id
+    env_section "bash" printf '%s\n' "$BASH_VERSION"
+    env_section "awk" readlink -f "$(command -v awk)"
+    env_section "awk version" bash -c 'awk -W version 2>&1 | head -1'
+    env_section "perl" perl -e 'print "$^V\n"'
+    # shellcheck disable=SC2016   # dpkg-query's own format fields
+    env_section "packages" dpkg-query -W -f '${Package} ${Version}\n' sleuthkit foremost testdisk scalpel \
+      bulk-extractor ent e2fsprogs udisks2 coreutils util-linux gawk mawk perl
+    printf '\n== tools\n'
+    for t in mmls fsstat fls icat istat ifind blkls blkcalc sigfind mactime foremost photorec scalpel \
+             bulk_extractor ent mke2fs debugfs e2fsck udisksctl fallocate getfattr; do
+      printf '%-15s %s\n' "$t" "$(command -v "$t" || echo 'not installed')"
+    done
+    env_section "foremost.conf" ls -l /etc/foremost.conf /usr/local/etc/foremost.conf
+    env_section "CPUs" nproc
+    env_section "memory" free -h
+    env_section "limits" bash -c 'ulimit -a'
+    env_section "locale" locale
+    env_section "environment" bash -c 'env | grep -E "^(LANG|LC_|TZ|PATH|TMPDIR|CHUNK_BYTES)=" | sort'
+    env_section "image" ls -l "$IMAGE"
+    env_section "image filesystem" findmnt -T "$IMAGE"
+    env_section "output filesystem" findmnt -T "$OUTBASE"
+    env_section "output space" df -h "$OUTBASE"
+    env_section "output NAME_MAX" getconf NAME_MAX "$OUTBASE"
+    env_section "mmls" mmls -b "$SECTOR" "$IMAGE"
+  } > "$DEBUG_DIR/environment.txt"
 }
 
 print_header() {
@@ -491,7 +582,18 @@ export_files() {
   fls -b "$SECTOR" -o "$OFFSET" -r -p "$IMAGE" > "$FSDIR/fls.txt" \
     || warn "fls exited non-zero; fls.txt may be incomplete."
   mkdir -p "$EXPORT_WORK"
+  # Longest file name the output filesystem takes, in bytes: 255 on ext4, XFS
+  # and btrfs, 143 in an eCryptfs-encrypted home folder.
+  NAME_MAX=$(getconf NAME_MAX "$OUTBASE" 2>/dev/null || true)
+  if [[ ! "$NAME_MAX" =~ ^[0-9]+$ ]] || (( NAME_MAX < 64 )); then NAME_MAX=255; fi
+  printf 'fs_path\texport_path\n' > "$SHORTENED"
   build_worklist < "$FSDIR/fls.txt" > "$EXPORT_WORK/worklist.tsv"
+  N_SHORT=$(( $(wc -l < "$SHORTENED") - 1 ))
+  if (( N_SHORT )); then
+    warn "$N_SHORT names are longer than the $NAME_MAX bytes the output filesystem allows; they are exported shortened, as listed in $SHORTENED."
+  else
+    rm -f -- "$SHORTENED"
+  fi
 
   run_export_workers
   assemble_export
@@ -503,12 +605,47 @@ export_files() {
   find "$OUT_ALLOC" "$OUT_DEL" -type f -exec chmod a-w {} +
   apply_folder_times
   rm -rf -- "$EXPORT_WORK"
-  info "Exported $ALLOC_COUNT allocated and $DEL_COUNT deleted files: $N_VERIFIED verified, $N_SIZE size mismatches, $N_READERR read errors, $N_FAILED failed."
+  info "Exported $ALLOC_COUNT allocated and $DEL_COUNT deleted files: $N_VERIFIED verified, $N_SIZE size mismatches, $N_READERR read errors, $N_WRITEERR write errors, $N_FAILED failed."
+  if (( N_WRITEERR )); then warn "$N_WRITEERR files could not be written to the output folder; see the write-error rows in metadata.tsv and export_errors.tsv."; fi
   if (( N_FAILED )); then warn "$N_FAILED exported files do not match the image data; see the FAILED rows in metadata.tsv."; fi
 }
 
 build_worklist() {   # fls -r -p lines on stdin; prints kind, state, address, filesystem path, destination
-  awk -F'\t' -v OFS='\t' '
+  # Bytes, not characters (LC_ALL=C): NAME_MAX counts bytes, and an NTFS name of
+  # 255 UTF-16 units can take up to 765 bytes as UTF-8. Names longer than the
+  # output filesystem allows are shortened and listed in $SHORTENED.
+  LC_ALL=C awk -F'\t' -v OFS='\t' -v max="$NAME_MAX" -v shortlog="$SHORTENED" '
+    BEGIN { CONT = "[\200-\277]$"; LEAD = "[\300-\377]$"; nshort = 0 }
+    function fit(name, tag,   ext, base, room) {   # name with ~tag before its extension, cut to max bytes
+      ext = ""; base = name
+      if (match(name, /.\.[^.]+$/) && RLENGTH - 1 <= 16) { ext = substr(name, RSTART + 1); base = substr(name, 1, RSTART) }
+      room = max - length(ext) - length(tag) - 1
+      if (length(base) > room) {
+        base = substr(base, 1, room)
+        # Do not end inside a UTF-8 character: drop trailing continuation bytes and their lead byte.
+        while (base ~ CONT) base = substr(base, 1, length(base) - 1)
+        if (base ~ LEAD) base = substr(base, 1, length(base) - 1)
+      }
+      return base "~" tag ext
+    }
+    function short(path,   n, p, i, key, out) {   # path with each over-long name shortened, the same way every time
+      if (length(path) <= max) return path
+      n = split(path, p, "/")
+      key = ""; out = ""
+      for (i = 1; i <= n; i++) {
+        key = (i == 1) ? p[i] : key "/" p[i]
+        if (length(p[i]) > max) {
+          if (!(key in alias)) {
+            nshort++
+            alias[key] = fit(p[i], "L" nshort)
+            print key, (out == "" ? "" : out "/") alias[key] >> shortlog
+          }
+          p[i] = alias[key]
+        }
+        out = (i == 1) ? p[i] : out "/" p[i]
+      }
+      return out
+    }
     {
       path = $2
       n = split($1, h, " ")
@@ -519,15 +656,18 @@ build_worklist() {   # fls -r -p lines on stdin; prints kind, state, address, fi
       if (path == "$BadClus:$Bad")      { print "sparse", state, addr, path, ""; next }
       # $OrphanFiles is a virtual folder (type V) that holds only deleted files.
       tree = (state == "deleted" || mtype == "V") ? "02_deleted" : "01_allocated"
-      dest = tree "/" path
+      # Shortened by path, not by tree, so an allocated folder gets the same
+      # name under 01_allocated/ and 02_deleted/.
+      dest = tree "/" short(path)
       if (mtype == "d" || mtype == "V") { print "dir", state, addr, path, dest; next }
       if (mtype != "r" && mtype != "v") { print "other", state, addr, path, ""; next }
       if (dest in seen) {   # a second entry with the same path: put its address before the extension
         dir = dest; sub(/[^\/]*$/, "", dir)
         name = substr(dest, length(dir) + 1)
-        if (match(name, /.\.[^.]+$/)) name = substr(name, 1, RSTART) "~" addr substr(name, RSTART + 1)
-        else name = name "~" addr
-        dest = dir name
+        if (match(name, /.\.[^.]+$/)) dup = substr(name, 1, RSTART) "~" addr substr(name, RSTART + 1)
+        else dup = name "~" addr
+        if (length(dup) > max) dup = fit(name, addr)
+        dest = dir dup
       }
       seen[dest] = 1
       print "file", state, addr, path, dest
@@ -652,7 +792,7 @@ for my $r (@rows) {
   }
   # An allocated folder can also exist under 02_deleted/, holding deleted files.
   my @targets = ("$out/$rel");
-  push @targets, "$out/02_deleted/$r->[$c{fs_path}]" if $type eq "dir" && $state eq "allocated";
+  push @targets, "$out/02_deleted/$1" if $type eq "dir" && $state eq "allocated" && $rel =~ m{^01_allocated/(.*)};
   my $ok = 1;
   for my $p (grep { -e } @targets) {
     for my $n (sort keys %x) { $ok = 0 unless setx($p, $n, $x{$n}) }
@@ -722,7 +862,8 @@ export_chunk() {   # exports the entries of worklist chunk $1; runs in its own b
           if (( DIG_HOLES && wsize >= HOLE_MIN )); then fallocate --dig-holes -- "$f" 2>/dev/null || true; fi
           dst=$(sha256sum < "$f"); dst="${dst%% *}"
         fi
-        if (( rc_t || rc_s )) || [[ -z "$dst" || "$src" != "$dst" ]]; then status="FAILED"
+        if (( rc_t )) || [[ -z "$dst" ]]; then status="write-error"
+        elif (( rc_s )) || [[ "$src" != "$dst" ]]; then status="FAILED"
         elif (( rc_i )); then status="read-error"
         elif [[ "$esize" != "$wsize" ]]; then status="size-mismatch"
         else status="verified"
@@ -778,38 +919,39 @@ assemble_export() {   # joins the chunk outputs in worklist order and counts the
   awk -F'\t' 'NR > 1 && $5 == "file" && $9 != "" { print $9 "  " $2 }' "$META" > "$FILE_HASHES"
 
   read -r ALLOC_COUNT ALLOC_BYTES DEL_COUNT DEL_BYTES N_FILES N_VERIFIED N_SIZE N_READERR N_FAILED \
-          N_MTIME N_DIRS N_REUSED N_SKIPPED < <(awk -F'\t' '
+          N_WRITEERR N_MTIME N_DIRS N_REUSED N_SKIPPED < <(awk -F'\t' '
     NR == 1 { next }
     $5 == "file" {
       files++
       if ($4 == "allocated") { ac++; ab += $7 } else { dc++; db += $7 }
       if ($1 == "verified") v++; else if ($1 == "size-mismatch") s++
       else if ($1 == "read-error") r++; else if ($1 == "FAILED") f++
+      else if ($1 == "write-error") w++
       if ($10 ~ /mtime/) m++
       next
     }
     $5 == "dir"    { dirs++; next }
     $5 == "reused" { reused++; next }
     { skipped++ }
-    END { printf "%d %d %d %d %d %d %d %d %d %d %d %d %d\n", ac, ab, dc, db, files, v, s, r, f, m, dirs, reused, skipped }' "$META")
+    END { printf "%d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", ac, ab, dc, db, files, v, s, r, f, w, m, dirs, reused, skipped }' "$META")
 }
 
 apply_folder_times() {   # after every file is written, since writing into a folder changes its times
-  local dest state m a fspath d set
+  local dest state m a d set
   N_DIRTIMES=0
   info "Setting folder timestamps."
-  while IFS=$'\037' read -r dest state m a fspath; do
+  while IFS=$'\037' read -r dest state m a; do
     set=0
     # An allocated folder can also exist under 02_deleted/, holding deleted files.
-    for d in "$OUTBASE/$dest" "$OUTBASE/02_deleted/$fspath"; do
+    for d in "$OUTBASE/$dest" "$OUTBASE/02_deleted/${dest#01_allocated/}"; do
       if [[ -d "$d" ]] && touch -c -m -d "$m" -- "$d"; then
         set=1
         if [[ -n "$a" ]]; then touch -c -a -d "$a" -- "$d" || true; fi
       fi
-      [[ "$state" == "allocated" ]] || break
+      [[ "$state" == "allocated" && "$dest" == 01_allocated/* ]] || break
     done
     N_DIRTIMES=$(( N_DIRTIMES + set ))
-  done < <(awk -F'\t' -v OFS='\037' 'NR > 1 && $5 == "dir" && $12 != "" { print $2, $4, $12, $14, $19 }' "$META")
+  done < <(awk -F'\t' -v OFS='\037' 'NR > 1 && $5 == "dir" && $12 != "" { print $2, $4, $12, $14 }' "$META")
 }
 
 # ---------------------------------------------------------------- export image (-I)
@@ -844,7 +986,7 @@ sub targets {   # paths in the image that carry this row's metadata
   my $r = shift;
   return () unless ($r->{type} eq "file" || $r->{type} eq "dir") && $r->{export_path} ne "";
   my @p = ($r->{export_path});
-  push @p, "02_deleted/$r->{fs_path}" if $r->{type} eq "dir" && $r->{state} eq "allocated";
+  push @p, "02_deleted/$1" if $r->{type} eq "dir" && $r->{state} eq "allocated" && $r->{export_path} =~ m{^01_allocated/(.*)};
   return @p;
 }
 sub want {   # field => ISO time; FAT has no change time, so ctime falls back to modified
@@ -962,7 +1104,7 @@ image_label() {   # ext4 labels hold 16 bytes; the label names the mount point
 }
 
 export_image() {
-  local files dirs data extra entries inodes bytes avail stage="$OUTBASE/.image_root" result errs="$FSDIR/image_errors.txt"
+  local files dirs data extra entries inodes bytes avail stage="$OUTBASE/.image_root" result fsck_out errs="$FSDIR/image_errors.txt"
   IMAGE_NOTE="" IMG_SHA="" MOUNT_NOTE="not mounted" LOOPDEV="" MOUNTPOINT="" IMG_VERIFIED=0
   STAGING_NOTE="kept in 01_allocated/ and 02_deleted/ (use -D to remove them once the image is verified)"
 
@@ -998,10 +1140,14 @@ export_image() {
   rm -rf -- "$stage"
 
   info "Setting the original timestamps in the image with debugfs."
-  result=$(perl -e "$TIME_PL$STAMP_PL" "$IMG" "$META" "$EXPORT_WORK.cmds" 2>> "$errs")
-  rm -f -- "$EXPORT_WORK.cmds"
+  result=$(perl -e "$TIME_PL$STAMP_PL" "$IMG" "$META" "$EXPORT_WORK.cmds" 2> "$EXPORT_WORK.stamp_err")
+  # Every debugfs run prints its version line; keep only real messages.
+  grep -v '^debugfs [0-9]' "$EXPORT_WORK.stamp_err" >> "$errs" || true
+  rm -f -- "$EXPORT_WORK.cmds" "$EXPORT_WORK.stamp_err"
   read -r N_STAMPED N_UNSTAMPED N_CLAMPED N_DBERR <<< "${result:-0 0 0 1}"
-  if ! e2fsck -fn "$IMG" >> "$errs" 2>&1; then
+  # e2fsck's report is kept only when it finds errors.
+  if ! fsck_out=$(e2fsck -fn "$IMG" 2>&1); then
+    printf '%s\n' "$fsck_out" >> "$errs"
     warn "e2fsck reports errors in export.img; it was removed. See 03_filesystem/image_errors.txt."
     IMAGE_NOTE="not built: e2fsck found errors after stamping, see 03_filesystem/image_errors.txt"
     rm -f -- "$IMG"
@@ -1229,23 +1375,32 @@ bitlocker  y  8192  \xeb\x58\x90-FVE-FS-
 EOF
 }
 
+carver_failed() {   # tool name, its output directory, its own log or audit file
+  CARVE_FAILED["$2"]=1
+  if [[ -s "$3" ]]; then
+    warn "$1 exited non-zero; see $3."
+  else
+    warn "$1 exited non-zero without writing $(basename "$3"); its error output is above in $LOG."
+  fi
+}
+
 run_carvers() {
   if (( SKIP_CARVING )); then return 0; fi
 
   info "foremost: all built-in types (${FM_FLAGS[*]})."
-  foremost -t all "${FM_FLAGS[@]}" -i "$TARGET" -o "$OUT_FM" >/dev/null \
-    || warn "foremost exited non-zero; see $OUT_FM/audit.txt."
+  foremost -t all "${FM_FLAGS[@]}" -i "$TARGET" -o "$OUT_FM" > "$(tool_out foremost)" \
+    || carver_failed foremost "$OUT_FM" "$OUT_FM/audit.txt"
   if [[ "$MODE" == "volume" ]] && (( DO_SLACK )); then
     info "foremost: all built-in types on file slack, without quick mode."
-    foremost -t all -i "$SLACK" -o "$OUT_FM_SLACK" >/dev/null \
-      || warn "foremost exited non-zero on slack; see $OUT_FM_SLACK/audit.txt."
+    foremost -t all -i "$SLACK" -o "$OUT_FM_SLACK" > "$(tool_out foremost_slack)" \
+      || carver_failed "foremost (slack)" "$OUT_FM_SLACK" "$OUT_FM_SLACK/audit.txt"
   fi
 
   info "PhotoRec: all known formats."
   mkdir -p "$OUT_PR"
   ( cd "$OUT_PR" && photorec /log /d "$OUT_PR/recup" /cmd "$TARGET" \
-      partition_none,options,paranoid,fileopt,everything,enable,wholespace,search >/dev/null ) \
-    || warn "PhotoRec exited non-zero; see $OUT_PR/photorec.log."
+      partition_none,options,paranoid,fileopt,everything,enable,wholespace,search > "$(tool_out photorec)" ) \
+    || carver_failed PhotoRec "$OUT_PR" "$OUT_PR/photorec.log"
 
   if (( ! DO_SCALPEL )); then
     warn "scalpel: $SCALPEL_NOTE. Private key and BitLocker signatures were not searched (PhotoRec still finds KeePass databases)."
@@ -1253,8 +1408,8 @@ run_carvers() {
     local conf="$OUTBASE/scalpel_custom.conf"
     write_scalpel_conf "$conf"
     info "scalpel: custom signatures from $conf."
-    scalpel -c "$conf" -o "$OUT_SC" "$TARGET" >/dev/null \
-      || warn "scalpel exited non-zero; see $OUT_SC/audit.txt."
+    scalpel -c "$conf" -o "$OUT_SC" "$TARGET" > "$(tool_out scalpel)" \
+      || carver_failed scalpel "$OUT_SC" "$OUT_SC/audit.txt"
   fi
 }
 
@@ -1275,11 +1430,11 @@ run_bulk_extractor() {
   elif [[ "$MODE" == "region" ]]; then
     if (( SKIP_CARVING )); then return 0; fi
     info "bulk_extractor: scanning the region with $THREADS threads."
-    bulk_extractor -o "$OUT_BE" -j "$THREADS" "$TARGET" >/dev/null || warn "bulk_extractor exited non-zero."
+    bulk_extractor -o "$OUT_BE" -j "$THREADS" "$TARGET" > "$(tool_out bulk_extractor)" || warn "bulk_extractor exited non-zero."
     BE_NOTE="run on the region; add $R_BASE to its offsets for image offsets"
   else
     info "bulk_extractor: scanning the whole image with $THREADS threads."
-    bulk_extractor -o "$OUT_BE" -j "$THREADS" "$IMAGE" >/dev/null || warn "bulk_extractor exited non-zero."
+    bulk_extractor -o "$OUT_BE" -j "$THREADS" "$IMAGE" > "$(tool_out bulk_extractor)" || warn "bulk_extractor exited non-zero."
     BE_NOTE="run on the whole image; offsets are image offsets"
   fi
 }
@@ -1293,7 +1448,7 @@ write_manifest() {
   # Exported files are not read again: that would take a third pass over them
   # and reset the accessed times just set. Their verified hashes are reused.
   ( cd "$OUTBASE" && find . \( -path ./00_extracted -o -path ./01_allocated -o -path ./02_deleted \
-        -o -path ./.export_work \) -prune -o -type f ! -path ./export.img \
+        -o -path ./.export_work -o -path ./debug \) -prune -o -type f ! -path ./export.img \
       ! -path './manifest.sha256*' ! -path './carve.log' ! -path './REPORT.txt' \
       ! -path './duplicates.txt' ! -path './INCOMPLETE' -print0 \
       | sort -z | xargs -0 -r sha256sum ) > "$MANIFEST"
@@ -1314,7 +1469,7 @@ write_manifest() {
       path = $0
       sub(/^[0-9a-f]+ [ *]/, "", path)   # strip "<hash>  " to leave the path
     }
-    path ~ /^\.\/0[1-3]/ && path !~ /(audit\.txt|\.log)$/ {
+    path ~ /^\.\/0[1-3]/ && path !~ /(audit\.txt|\.log|\/report\.xml)$/ {
       n[hash]++
       list[hash] = list[hash] "\n    " path
     }
@@ -1332,12 +1487,14 @@ ext_summary() {   # file paths on stdin; counts them by extension, at most $1 li
 }
 
 count_types() {   # summarise the carved files in directory $1 by extension
+  # Skips the carvers' own files (audit.txt, logs, PhotoRec's report.xml), not carved XML.
   if [[ ! -d "$1" ]]; then
-    echo "    not run"
+    if [[ -n "${CARVE_FAILED[$1]:-}" ]]; then echo "    failed, no output (its error is in carve.log)"; else echo "    not run"; fi
     return 0
   fi
-  find "$1" -type f ! -name 'audit.txt' ! -name '*.log' ! -name '*.xml' | ext_summary
-  echo "    total: $(find "$1" -type f ! -name 'audit.txt' ! -name '*.log' ! -name '*.xml' | wc -l)"
+  if [[ -n "${CARVE_FAILED[$1]:-}" ]]; then echo "    exited non-zero, results may be incomplete (see carve.log)"; fi
+  find "$1" -type f ! -name 'audit.txt' ! -name '*.log' ! -name 'report.xml' | ext_summary
+  echo "    total: $(find "$1" -type f ! -name 'audit.txt' ! -name '*.log' ! -name 'report.xml' | wc -l)"
 }
 
 report_mapping() {
@@ -1376,14 +1533,18 @@ report_export() {
   echo "Exported files    : $ALLOC_COUNT allocated in 01_allocated/ ($ALLOC_BYTES bytes)"
   echo "                    $DEL_COUNT deleted in 02_deleted/ ($DEL_BYTES bytes)"
   echo "                    including NTFS system files (\$MFT, \$LogFile, ...) and alternate data streams"
-  echo "Verification      : $N_VERIFIED verified, $N_SIZE size mismatches, $N_READERR read errors, $N_FAILED FAILED"
+  echo "Verification      : $N_VERIFIED verified, $N_SIZE size mismatches, $N_READERR read errors, $N_WRITEERR write errors, $N_FAILED FAILED"
   echo "File hashes       : files.sha256 (check with: sha256sum -c files.sha256)"
   echo "Timestamps set    : $N_MTIME of $N_FILES files, $N_DIRTIMES of $N_DIRS folders"
   echo "Not exported      : $N_REUSED deleted names whose MFT entry was reused, $N_SKIPPED other entries"
   echo "Metadata          : 03_filesystem/metadata.tsv, istat.txt and fls.txt"
   echo "Extended attrs    : $XATTR_NOTE"
   if [[ -f "$EXPORT_ERRORS" ]]; then
-    echo "Read errors       : 03_filesystem/export_errors.tsv"
+    echo "Read/write errors : 03_filesystem/export_errors.tsv"
+  fi
+  if (( N_SHORT )); then
+    echo "Shortened names   : $N_SHORT longer than the output filesystem's $NAME_MAX-byte limit;"
+    echo "                    03_filesystem/shortened_names.tsv lists the original and exported paths"
   fi
   echo "Bodyfile          : 03_filesystem/bodyfile.txt ($BODY_ENTRIES entries, $BODY_DELETED deleted)"
   echo "Timeline          : $TIMELINE_NOTE"
@@ -1415,7 +1576,9 @@ report_export() {
   echo "                   bytes than the metadata states (seen with deleted files)"
   echo "  - read-error     icat reported an error (export_errors.tsv); the copy holds"
   echo "                   what could be read"
-  echo "  - FAILED         the copy differs from the image data (write error or full disk)"
+  echo "  - write-error    the copy could not be written (full disk, or a name the output"
+  echo "                   filesystem refused); details in export_errors.tsv"
+  echo "  - FAILED         the copy was written but differs from the image data"
   echo
   echo "Metadata"
   echo "  - metadata.tsv has a row for every file, stream and folder, and for every entry"
@@ -1442,6 +1605,8 @@ report_export() {
   echo "    parent folder; otherwise it is under 02_deleted/\$OrphanFiles/."
   echo "  - When two entries have the same path, such as two deleted copies, the second"
   echo "    is exported with ~<address> before its extension."
+  echo "  - A name longer than the output filesystem allows ($NAME_MAX bytes here) is cut"
+  echo "    short and ends in ~L<n> before its extension; fs_path keeps the original."
 }
 
 write_report() {
@@ -1496,6 +1661,10 @@ write_report() {
     fi
     echo
     echo "Output manifest   : manifest.sha256 (hashed in manifest.sha256.sha256)"
+    if (( VERBOSE )); then
+      echo "Debug output      : debug/ (-v): trace.log, environment.txt, timings.tsv and tool output;"
+      echo "                    not in manifest.sha256, since the trace is written until the run ends"
+    fi
     if [[ "$MODE" != "export" ]]; then
       echo "Extracted data    : $EXTRACT_NOTE"
       rebuild_commands | sed 's/^/    /'
@@ -1570,6 +1739,7 @@ remove_extracted() {
 # ---------------------------------------------------------------- main
 
 main() {
+  ARGS=("$@")
   parse_args "$@"
   validate_args
   check_requirements
@@ -1577,33 +1747,37 @@ main() {
   trap on_signal INT TERM
 
   print_header
-  hash_image_before
+  if (( VERBOSE )); then
+    write_environment
+    info "Verbose: trace, environment, timings and tool output go to $DEBUG_DIR."
+  fi
+  timed hash_image_before
 
   SKIP_CARVING=0
   case "$MODE" in
     volume)
-      find_volume
-      extract_unallocated ;;
+      timed find_volume
+      timed extract_unallocated ;;
     region)
-      extract_region
-      entropy_map
-      find_boot_sectors ;;
+      timed extract_region
+      timed entropy_map
+      timed find_boot_sectors ;;
     export)
-      find_volume
-      export_files
-      if (( DO_IMAGE )); then export_image; fi ;;
+      timed find_volume
+      timed export_files
+      if (( DO_IMAGE )); then timed export_image; fi ;;
   esac
 
   if [[ "$MODE" != "export" ]]; then
     TARGET_SIZE=$(size "$TARGET")
     TARGET_SHA=$(sha "$TARGET")
     info "Carving $(basename "$TARGET"): $TARGET_SIZE bytes, SHA-256 $TARGET_SHA."
-    run_carvers
-    run_bulk_extractor
+    timed run_carvers
+    timed run_bulk_extractor
   fi
-  hash_image_after
+  timed hash_image_after
   remove_exported_folders
-  write_manifest
+  timed write_manifest
   remove_extracted
   write_report
 
@@ -1614,8 +1788,8 @@ main() {
   if [[ -n "${MOUNTPOINT:-}" ]]; then
     info "export.img is mounted read-only at $MOUNTPOINT. Unmount: udisksctl unmount -b $LOOPDEV && udisksctl loop-delete -b $LOOPDEV"
   fi
-  if (( ${N_FAILED:-0} )); then
-    die "$N_FAILED exported files do not match the image data. See the FAILED rows in $META." 1
+  if (( ${N_FAILED:-0} || ${N_WRITEERR:-0} )); then
+    die "${N_WRITEERR:-0} exported files could not be written and ${N_FAILED:-0} do not match the image data. See the write-error and FAILED rows in $META." 1
   fi
   info "Finished $(ts). Report: $REPORT"
 }
