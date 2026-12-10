@@ -4,6 +4,8 @@
 #   carve_all_win.sh - multi-tool file carving of a Windows (NTFS) disk image
 #
 # SYNOPSIS
+#   carve_all_win.sh -i IMAGE -A [-o OUTDIR] [-e SHA256] [-b SECTOR_SIZE]
+#                    [-j THREADS] [-S] [-B] [-C] [-I] [-D] [-v]
 #   carve_all_win.sh -i IMAGE [-o OUTDIR] [-e SHA256] [-b SECTOR_SIZE]
 #                    [-p OFFSET | -r START:COUNT [-X BE_DIR] [-F]]
 #                    [-j THREADS] [-S] [-B] [-C] [-D] [-v]
@@ -12,10 +14,31 @@
 #   carve_all_win.sh -h | -V
 #
 # DESCRIPTION
-#   Volume mode (default) carves the unallocated space of an NTFS volume. The
-#   largest NTFS partition is used unless -p is given. Unallocated clusters are
-#   extracted with blkls and carved with foremost, PhotoRec and scalpel;
-#   bulk_extractor runs on the whole image.
+#   All mode (-A) does the whole disk in one run. It reads the partition
+#   table with mmls and runs one step per target, each in its own folder,
+#   carving steps under OUTDIR/carved/ and file exports under
+#   OUTDIR/extracted/:
+#   every NTFS, FAT and exFAT volume's free space is carved (volume mode)
+#   and its files exported (export mode); every other filesystem sleuthkit
+#   can read is exported; every partition without a filesystem and every
+#   unallocated range is carved (region mode). A filesystem left in an
+#   unallocated range, at its start or at a boot sector the region step
+#   finds, is exported too, but not carved again. The exports run first, so
+#   the files are there to work on while the carving runs.
+#   The image is hashed once before the first step and once after the last;
+#   bulk_extractor runs once, on the whole image, and the region steps
+#   reuse its output. Nothing is stored twice: carving steps delete the data
+#   they extracted once they succeed, -I keeps only export.img once it is
+#   verified, and identical carved files across steps become hard links.
+#   A failed step does not stop the others. The run's own
+#   folder, OUTDIR/carve_all_run_<UTC timestamp>/, holds REPORT.txt, which
+#   sums up every step, the log, and review_bundle.tar.gz with the reports,
+#   logs and metadata of all the steps, without the recovered files.
+#
+#   Volume mode (default) carves the unallocated space of an NTFS, FAT or
+#   exFAT volume. The largest NTFS partition is used unless -p is given.
+#   Unallocated clusters are extracted with blkls and carved with foremost,
+#   PhotoRec and scalpel; bulk_extractor runs on the whole image.
 #
 #   Region mode (-r) carves a sector range that belongs to no filesystem, such
 #   as an "Unallocated" row in mmls output. The range is extracted with dd,
@@ -62,13 +85,19 @@
 #   -i IMAGE        evidence image (raw/dd, or an affuse .raw view); required
 #   -o OUTDIR       output directory, which must be empty or absent
 #                   (default: ./carve_<image>_<UTC timestamp>, or
-#                   ./export_<image>_<UTC timestamp> with -E)
+#                   ./export_<image>_<UTC timestamp> with -E). With -A, the
+#                   folder to put carved/, extracted/ and the run folder in;
+#                   it may hold other things, but carved/ and extracted/
+#                   must be empty or absent
 #   -e SHA256       expected SHA-256 of the image, checked before the run
 #   -b SECTOR_SIZE  bytes per sector: 512 (default) or 4096 for 4Kn disks
 #   -p OFFSET       volume and export modes: start sector of the volume.
-#                   Volume mode refuses filesystems other than NTFS (carve
-#                   them with -r); export mode takes any filesystem
-#                   sleuthkit can read
+#                   Volume mode takes NTFS, FAT and exFAT (carve others
+#                   with -r); export mode takes any filesystem sleuthkit
+#                   can read
+#   -A              all mode: carve and export every partition and
+#                   unallocated range of the disk (see DESCRIPTION). -S, -B,
+#                   -C and -I are passed to the steps they apply to
 #   -E              export mode: export the volume's files instead of carving
 #   -I              export mode: pack the export into export.img (ext4) with
 #                   each file's original created, modified, accessed and MFT
@@ -86,7 +115,7 @@
 #   -D              delete 00_extracted/ at the end, if the run succeeded
 #                   and the image hash still matches. With -E -I: delete
 #                   01_allocated/ and 02_deleted/ once export.img is verified
-#                   and the image hash still matches
+#                   and the image hash still matches. -A always does both
 #   -v              verbose: also write debug/ in the output directory, with
 #                   a timestamped trace of every command the script runs,
 #                   the machine, tool and filesystem details, the time each
@@ -103,6 +132,10 @@
 #   130  interrupted
 #
 # EXAMPLES
+#   Everything: carve and export every partition and unallocated range,
+#   with file slack, export images and debug output:
+#     carve_all_win.sh -i evidence.raw -o case_out -A -S -I -v -e <sha256>
+#
 #   Carve the unallocated space of the largest NTFS volume:
 #     carve_all_win.sh -i evidence.raw -o carving -e <sha256>
 #
@@ -124,7 +157,7 @@
 
 set -euo pipefail
 
-readonly VERSION="1.1.1"
+readonly VERSION="1.2.0"
 readonly CHUNK="${CHUNK_BYTES:-$((256 * 1024 * 1024))}"   # entropy map chunk size in bytes
 readonly PHOTOREC_UNIT=512                                 # PhotoRec's f<N> names count 512-byte units
 readonly EXPORT_CHUNK=200                                  # export mode: worklist entries per worker job
@@ -134,7 +167,11 @@ IMAGE="" OUTBASE="" OFFSET="" EXPECTED="" REGION="" BE_EXISTING=""
 THREADS="$(nproc 2>/dev/null || echo 4)"
 SECTOR=512
 DO_SLACK=0 DO_BE=1 DO_SCALPEL=1 FORCE=0 DO_DELETE=0 DO_EXPORT=0 DO_IMAGE=0
-VERBOSE=0 DEBUG_DIR=""
+VERBOSE=0 DEBUG_DIR="" DO_ALL=0 NO_SCALPEL_ASKED=0
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+# Set by an -A run for the steps it starts: the image hash it took, so the
+# steps do not hash the 64 GiB image again. Not for use by hand.
+PARENT_SHA="${CARVE_ALL_PARENT_SHA:-}"
 ARGS=()            # the command line, for debug/environment.txt
 HAVE_ENT=0 HAVE_SIGFIND=0 HAVE_MACTIME=0
 NODATA=""         # set when a region holds no data, for the log and report
@@ -193,7 +230,7 @@ on_signal() {
 
 parse_args() {
   local opt
-  while getopts ":i:o:p:e:r:X:j:b:SBCDEFIvhV" opt; do
+  while getopts ":i:o:p:e:r:X:j:b:ASBCDEFIvhV" opt; do
     case "$opt" in
       i) IMAGE="$OPTARG" ;;
       o) OUTBASE="$OPTARG" ;;
@@ -203,9 +240,10 @@ parse_args() {
       X) BE_EXISTING="$OPTARG" ;;
       j) THREADS="$OPTARG" ;;
       b) SECTOR="$OPTARG" ;;
+      A) DO_ALL=1 ;;
       S) DO_SLACK=1 ;;
       B) DO_BE=0 ;;
-      C) DO_SCALPEL=0 ;;
+      C) DO_SCALPEL=0; NO_SCALPEL_ASKED=1 ;;
       D) DO_DELETE=1 ;;
       E) DO_EXPORT=1 ;;
       F) FORCE=1 ;;
@@ -232,6 +270,13 @@ validate_args() {
 
   MODE="volume"
   if (( DO_EXPORT )); then MODE="export"; fi
+  if (( DO_ALL )); then
+    if (( DO_EXPORT )) || [[ -n "$OFFSET$REGION" ]]; then
+      die "-A works out the targets itself; do not combine it with -E, -p or -r."
+    fi
+    MODE="all"
+    PARENT_SHA=""   # an -A run always hashes the image itself
+  fi
   if [[ -n "$REGION" ]]; then
     [[ "$MODE" == "volume" ]] || die "Use either -E (export mode) or -r (region mode), not both."
     MODE="region"
@@ -250,7 +295,7 @@ validate_args() {
     [[ -z "$BE_EXISTING" ]] || die "-X only applies to region mode (-r)."
     (( ! FORCE )) || die "-F only applies to region mode (-r)."
   fi
-  if [[ "$MODE" != "export" ]] && (( DO_IMAGE )); then die "-I only applies to export mode (-E)."; fi
+  if [[ "$MODE" != "export" && "$MODE" != "all" ]] && (( DO_IMAGE )); then die "-I only applies to export mode (-E) and -A."; fi
   if [[ "$MODE" == "export" ]] && (( DO_SLACK || ! DO_BE || ! DO_SCALPEL )); then
     die "-S, -B and -C only apply to the carving modes, not to export mode (-E)."
   fi
@@ -266,6 +311,7 @@ check_requirements() {
     volume) need=(foremost photorec mmls fsstat blkls blkcalc) ;;
     region) need=(foremost photorec dd) ;;
     export) need=(mmls fsstat fls icat istat) ;;
+    all)    need=(foremost photorec mmls fsstat blkls blkcalc dd fls icat istat) ;;
   esac
   if (( DO_IMAGE )); then need+=(mke2fs debugfs e2fsck perl); fi
   for t in sha256sum "${need[@]}"; do
@@ -310,8 +356,22 @@ check_requirements() {
 prepare_output() {
   IMAGE="$(readlink -f "$IMAGE")"
   IMG_NAME="$(basename "$IMAGE")"
-  local prefix="carve"
+  local prefix="carve" d
   if [[ "$MODE" == "export" ]]; then prefix="export"; fi
+  if [[ "$MODE" == "all" ]]; then
+    # -o is the parent folder, which may hold other work: carved/, extracted/
+    # and this run's own folder go inside it.
+    ALL_ROOT="${OUTBASE:-./all_${IMG_NAME%.*}_$(date -u +%Y%m%dT%H%M%SZ)}"
+    for d in carved extracted; do
+      if [[ -e "$ALL_ROOT/$d" && -n "$(ls -A "$ALL_ROOT/$d" 2>/dev/null)" ]]; then
+        die "$ALL_ROOT/$d already holds output. Move it away, or give -A another -o."
+      fi
+    done
+    mkdir -p "$ALL_ROOT/carved" "$ALL_ROOT/extracted"
+    ALL_ROOT="$(readlink -f "$ALL_ROOT")"
+    RUN_NAME="carve_all_run_$(date -u +%Y%m%dT%H%M%SZ)"
+    OUTBASE="$ALL_ROOT/$RUN_NAME"
+  fi
   OUTBASE="${OUTBASE:-./${prefix}_${IMG_NAME%.*}_$(date -u +%Y%m%dT%H%M%SZ)}"
   if [[ -e "$OUTBASE" && -n "$(ls -A "$OUTBASE" 2>/dev/null)" ]]; then
     die "Output directory exists and is not empty: $OUTBASE"
@@ -343,11 +403,13 @@ prepare_output() {
   FILE_HASHES="$OUTBASE/files.sha256"
   EXPORT_WORK="$OUTBASE/.export_work"
   IMG="$OUTBASE/export.img"
-  if [[ "$MODE" != "export" ]]; then mkdir -p "$WORK"; fi
+  if [[ "$MODE" == "volume" || "$MODE" == "region" ]]; then mkdir -p "$WORK"; fi
   echo "Started $(ts). Remove only after the run completes." > "$OUTBASE/INCOMPLETE"
 
   # tee ignores INT/TERM so an interrupted run still gets its last lines logged.
+  exec {ORIG_OUT}>&1 {ORIG_ERR}>&2
   exec > >(trap '' INT TERM; exec tee -a "$LOG") 2>&1
+  TEE_PID=$!
   if (( VERBOSE )); then start_debug; fi
 }
 
@@ -410,7 +472,11 @@ write_environment() {   # -v: the machine, tools and filesystems, for troublesho
 }
 
 print_header() {
-  if [[ "$MODE" == "export" ]]; then echo "Forensic export started $(ts)"; else echo "Forensic carving started $(ts)"; fi
+  case "$MODE" in
+    export) echo "Forensic export started $(ts)" ;;
+    all)    echo "Forensic carving and export of the whole disk started $(ts)" ;;
+    *)      echo "Forensic carving started $(ts)" ;;
+  esac
   echo "  Version  : carve_all_win.sh $VERSION"
   echo "  Mode     : $MODE"
   echo "  Examiner : ${SUDO_USER:-$(id -un)}@$(hostname)"
@@ -443,6 +509,13 @@ print_header() {
 # ---------------------------------------------------------------- evidence hashing
 
 hash_image_before() {
+  if [[ -n "$PARENT_SHA" ]]; then
+    [[ "$PARENT_SHA" =~ ^[0-9a-f]{64}$ ]] || die "CARVE_ALL_PARENT_SHA is not a SHA-256."
+    PRE_SHA="$PARENT_SHA"
+    EXPECT_RESULT="checked by the -A run that started this step"
+    info "Image SHA-256 $PRE_SHA, taken by the -A run, which hashes the image before its first step and after its last."
+    return 0
+  fi
   info "Hashing the image before the run."
   PRE_SHA=$(sha "$IMAGE")
   info "SHA-256 $PRE_SHA"
@@ -455,6 +528,11 @@ hash_image_before() {
 }
 
 hash_image_after() {
+  if [[ -n "$PARENT_SHA" ]]; then
+    INTEGRITY_OK=1
+    INTEGRITY="checked by the -A run after its last step; see ../../${CARVE_ALL_PARENT_RUN:-carve_all_run_*}/REPORT.txt"
+    return 0
+  fi
   info "Hashing the image after the run."
   POST_SHA=$(sha "$IMAGE")
   if [[ "$PRE_SHA" == "$POST_SHA" ]]; then
@@ -494,17 +572,17 @@ find_volume() {
   local stat_out fs_sector
   stat_out="$(fsstat -b "$SECTOR" -o "$OFFSET" "$IMAGE" 2>/dev/null || true)"
   FSTYPE="$(fsstat -b "$SECTOR" -o "$OFFSET" -t "$IMAGE" 2>/dev/null || true)"
-  # Volume mode's cluster mapping (blkcalc, ifind) assumes NTFS cluster addressing;
-  # sleuthkit numbers FAT and other filesystems differently, so refuse them there.
+  # Volume mode maps carved offsets back to the image through sleuthkit's data
+  # units, which it knows for NTFS (clusters) and FAT and exFAT (sectors).
   # Export mode only needs sleuthkit to read the filesystem.
-  if [[ -z "$FSTYPE" ]] || [[ "$FSTYPE" != "ntfs" && "$MODE" == "volume" ]]; then
+  if [[ -z "$FSTYPE" ]] || [[ "$MODE" == "volume" && ! "$FSTYPE" =~ ^(ntfs|fat12|fat16|fat32|exfat)$ ]]; then
     local count region_hint
     count="$(partition_sectors "$OFFSET")"
     region_hint="-r $OFFSET:${count:-<sector count>}"
     if [[ -z "$FSTYPE" ]]; then
       die "No filesystem found at sector $OFFSET. Check -p and -b, or carve it as raw space with $region_hint."
     fi
-    die "The volume at sector $OFFSET is $FSTYPE, not NTFS. Volume mode only supports NTFS; export its files with -E, or carve it with $region_hint."
+    die "The volume at sector $OFFSET is $FSTYPE. Volume mode supports NTFS, FAT and exFAT; export its files with -E, or carve it with $region_hint."
   fi
   CLUSTER="$(awk -F': *' '/^(Cluster|Block) Size/ { print $2; exit }' <<< "$stat_out")"
   CLUSTER="${CLUSTER:-4096}"
@@ -538,7 +616,8 @@ extract_unallocated() {
     SLACK_SHA=$(sha "$SLACK")
     info "slack.blkls is $(size "$SLACK") bytes, SHA-256 $SLACK_SHA."
   fi
-  FM_FLAGS=(-q -b "$CLUSTER")
+  # foremost checks the start of every data unit: a cluster on NTFS, a sector on FAT and exFAT.
+  FM_FLAGS=(-q -b "$UNIT")
 }
 
 # ---------------------------------------------------------------- export mode
@@ -587,6 +666,7 @@ export_files() {
   NAME_MAX=$(getconf NAME_MAX "$OUTBASE" 2>/dev/null || true)
   if [[ ! "$NAME_MAX" =~ ^[0-9]+$ ]] || (( NAME_MAX < 64 )); then NAME_MAX=255; fi
   printf 'fs_path\texport_path\n' > "$SHORTENED"
+  : > "$EXPORT_WORK/links.tsv"
   build_worklist < "$FSDIR/fls.txt" > "$EXPORT_WORK/worklist.tsv"
   N_SHORT=$(( $(wc -l < "$SHORTENED") - 1 ))
   if (( N_SHORT )); then
@@ -596,6 +676,7 @@ export_files() {
   fi
 
   run_export_workers
+  link_hardlinks
   assemble_export
   # Every folder of the volume exists in the export, even with nothing exported into it.
   awk -F'\t' 'NR > 1 && $5 == "dir" && $2 != "" { print $2 }' "$META" \
@@ -614,7 +695,7 @@ build_worklist() {   # fls -r -p lines on stdin; prints kind, state, address, fi
   # Bytes, not characters (LC_ALL=C): NAME_MAX counts bytes, and an NTFS name of
   # 255 UTF-16 units can take up to 765 bytes as UTF-8. Names longer than the
   # output filesystem allows are shortened and listed in $SHORTENED.
-  LC_ALL=C awk -F'\t' -v OFS='\t' -v max="$NAME_MAX" -v shortlog="$SHORTENED" '
+  LC_ALL=C awk -F'\t' -v OFS='\t' -v max="$NAME_MAX" -v shortlog="$SHORTENED" -v linklog="$EXPORT_WORK/links.tsv" '
     BEGIN { CONT = "[\200-\277]$"; LEAD = "[\300-\377]$"; nshort = 0 }
     function fit(name, tag,   ext, base, room) {   # name with ~tag before its extension, cut to max bytes
       ext = ""; base = name
@@ -670,6 +751,10 @@ build_worklist() {   # fls -r -p lines on stdin; prints kind, state, address, fi
         dest = dir dup
       }
       seen[dest] = 1
+      # Another name of an MFT entry already listed (an NTFS hard link): the data
+      # is read once, and this name becomes a hard link to that copy.
+      if ((state, addr) in first) { print "link", state, addr, path, dest, first[state, addr] >> linklog; next }
+      first[state, addr] = dest
       print "file", state, addr, path, dest
     }'
 }
@@ -749,6 +834,14 @@ for my $r (@rows) {
   $zone{$main} = \%z if %z;
 }
 
+# NTFS hard links: the other names a copy is stored under. A linked name shares
+# the copy's inode, so it carries the same attributes.
+my %others;
+for my $r (@rows) {
+  my $t = $r->[$c{hardlink_of}] // "";
+  push @{ $others{$t} }, "\\" . ($r->[$c{fs_path}] =~ tr{/}{\\}r) if $t ne "";
+}
+
 my ($files, $dirs, $failed, $zones) = (0, 0, 0, 0);
 sub setx {
   my ($path, $name, $value) = @_;
@@ -763,6 +856,7 @@ sub setx {
 for my $r (@rows) {
   my ($type, $rel, $state) = ($r->[$c{type}], $r->[$c{export_path}], $r->[$c{state}]);
   next unless ($type eq "file" || $type eq "dir") && $rel ne "";
+  if (($r->[$c{hardlink_of}] // "") ne "") { $files++; next }
   my $winpath = "\\" . ($r->[$c{fs_path}] =~ tr{/}{\\}r);
   my %x = (
     "user.forensic.source_path"   => $winpath,
@@ -784,6 +878,7 @@ for my $r (@rows) {
     ucfirst $state, ($type eq "dir" ? "folder" : "file"), $winpath, $r->[$c{address}],
     map { $r->[$c{$_}] || "unknown" } qw(si_created si_modified si_mft_modified);
   $x{"user.xdg.tags"} = "deleted" if $state eq "deleted";
+  $x{"user.forensic.other_names"} = join("\n", @{ $others{$rel} }) if $others{$rel};
   if (my $z = $zone{$rel}) {
     $x{"user.xdg.origin.url"}   = $z->{HostUrl};
     $x{"user.xdg.referrer.url"} = $z->{ReferrerUrl};
@@ -879,7 +974,7 @@ export_chunk() {   # exports the entries of worklist chunk $1; runs in its own b
       sparse) status="not exported: sparse, as large as the volume" ;;
       *)      status="not exported: not a regular file" ;;
     esac
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t\n' \
       "$status" "$dest" "$addr" "$state" "$kind" "$esize" "$wsize" "$src" "$dst" "$times" \
       "$si_b" "$si_m" "$si_c" "$si_a" "$fn_b" "$fn_m" "$fn_c" "$fn_a" "$fspath" "$flags" "$secid" >> "$rows"
   done < "$chunk"
@@ -903,9 +998,41 @@ run_export_workers() {
     || warn "An export worker exited non-zero; check metadata.tsv for missing rows."
 }
 
+link_hardlinks() {   # the other names of files already exported: hard links to that copy, as on the volume
+  local links="$EXPORT_WORK/links.tsv" fallback="$EXPORT_WORK/chunk.999999" kind state addr fspath dest target row
+  N_LINKED=0
+  : > "$EXPORT_WORK/links.rows"
+  [[ -s "$links" ]] || return 0
+  info "Linking $(wc -l < "$links") more names of files already exported (NTFS hard links), so their data is stored once."
+  # For each link, the exported copy's row if it was written; otherwise the link is exported on its own.
+  while IFS=$'\t' read -r kind state addr fspath dest target row; do
+    if [[ "$kind" == "ok" ]] && mkdir -p -- "$(dirname -- "$OUTBASE/$dest")" \
+         && ln -- "$OUTBASE/$target" "$OUTBASE/$dest" 2>> "$EXPORT_WORK/links.err"; then
+      printf '%s\n' "$row" >> "$EXPORT_WORK/links.rows"
+      N_LINKED=$(( N_LINKED + 1 ))
+    else
+      printf 'file\t%s\t%s\t%s\t%s\n' "$state" "$addr" "$fspath" "$dest" >> "$fallback"
+    fi
+  done < <(cat "$EXPORT_WORK"/chunk.??????.rows > "$EXPORT_WORK/exported.rows"
+           awk -F'\t' -v OFS='\t' '
+      FILENAME == ARGV[1] { if ($5 == "file" && $1 ~ /^(verified|size-mismatch|read-error)$/) row[$2] = $0; next }
+      {
+        if (!($6 in row)) { print "fallback", $2, $3, $4, $5, $6, ""; next }
+        n = split(row[$6], r, "\t")
+        r[1] = "linked"; r[2] = $5; r[19] = $4; r[22] = $6
+        line = r[1]; for (i = 2; i <= 22; i++) line = line "\t" r[i]
+        print "ok", $2, $3, $4, $5, $6, line
+      }' "$EXPORT_WORK/exported.rows" "$links")
+  if [[ -s "$fallback" ]]; then
+    warn "$(wc -l < "$fallback") names could not be linked to an exported copy; exporting them separately."
+    EXPORT_CHUNKS=999999 bash -c 'export_chunk "$1"' _ "$fallback"
+  fi
+  if [[ ! -s "$EXPORT_WORK/links.err" ]]; then rm -f -- "$EXPORT_WORK/links.err"; fi
+}
+
 assemble_export() {   # joins the chunk outputs in worklist order and counts the results
   local c
-  printf '%s\n' "status	export_path	address	state	type	size_metadata	size_written	sha256_image	sha256_export	times_applied	si_created	si_modified	si_mft_modified	si_accessed	fn_created	fn_modified	fn_mft_modified	fn_accessed	fs_path	flags	security_id" > "$META"
+  printf '%s\n' "status	export_path	address	state	type	size_metadata	size_written	sha256_image	sha256_export	times_applied	si_created	si_modified	si_mft_modified	si_accessed	fn_created	fn_modified	fn_mft_modified	fn_accessed	fs_path	flags	security_id	hardlink_of" > "$META"
   : > "$FSDIR/istat.txt"; : > "$EXPORT_ERRORS"
   for c in "$EXPORT_WORK"/chunk.??????; do
     [[ -f "$c.rows" ]] || { warn "No results for ${c##*/}; its entries are missing from metadata.tsv."; continue; }
@@ -913,13 +1040,15 @@ assemble_export() {   # joins the chunk outputs in worklist order and counts the
     cat -- "$c.istat" >> "$FSDIR/istat.txt"
     cat -- "$c.err" >> "$EXPORT_ERRORS"
   done
+  cat -- "$EXPORT_WORK/links.rows" >> "$META"
+  if [[ -f "$EXPORT_WORK/links.err" ]]; then cat -- "$EXPORT_WORK/links.err" >> "$EXPORT_ERRORS"; fi
   if [[ ! -s "$EXPORT_ERRORS" ]]; then rm -f -- "$EXPORT_ERRORS"; fi
 
   # sha256sum -c format, paths relative to the output directory.
   awk -F'\t' 'NR > 1 && $5 == "file" && $9 != "" { print $9 "  " $2 }' "$META" > "$FILE_HASHES"
 
   read -r ALLOC_COUNT ALLOC_BYTES DEL_COUNT DEL_BYTES N_FILES N_VERIFIED N_SIZE N_READERR N_FAILED \
-          N_WRITEERR N_MTIME N_DIRS N_REUSED N_SKIPPED < <(awk -F'\t' '
+          N_WRITEERR N_LINKED LINKED_BYTES N_MTIME N_DIRS N_REUSED N_SKIPPED < <(awk -F'\t' '
     NR == 1 { next }
     $5 == "file" {
       files++
@@ -927,13 +1056,14 @@ assemble_export() {   # joins the chunk outputs in worklist order and counts the
       if ($1 == "verified") v++; else if ($1 == "size-mismatch") s++
       else if ($1 == "read-error") r++; else if ($1 == "FAILED") f++
       else if ($1 == "write-error") w++
+      else if ($1 == "linked") { l++; lb += $7 }
       if ($10 ~ /mtime/) m++
       next
     }
     $5 == "dir"    { dirs++; next }
     $5 == "reused" { reused++; next }
     { skipped++ }
-    END { printf "%d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", ac, ab, dc, db, files, v, s, r, f, w, m, dirs, reused, skipped }' "$META")
+    END { printf "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", ac, ab, dc, db, files, v, s, r, f, w, l, lb, m, dirs, reused, skipped }' "$META")
 }
 
 apply_folder_times() {   # after every file is written, since writing into a folder changes its times
@@ -1478,6 +1608,43 @@ write_manifest() {
   DUP_GROUPS=$(grep -c 'copies)' "$DUPES" || true)
 }
 
+link_identical() {   # "<K|C><TAB><sha256><TAB><path>" lines on stdin; prints "<files linked> <bytes saved>"
+  # The first file with a given hash is kept. Each later carved file (C) with
+  # that hash, once cmp confirms the content, becomes a hard link to it, so
+  # the data is stored once under every name. Exported files (K) are never
+  # replaced: they carry their own times and extended attributes.
+  local role h p keep tmp n=0 bytes=0
+  local -A first=()
+  while IFS=$'\t' read -r role h p; do
+    if [[ ! -f "$p" ]]; then continue; fi
+    if [[ -z "${first[$h]:-}" ]]; then first[$h]="$p"; continue; fi
+    if [[ "$role" != "C" ]]; then continue; fi
+    keep="${first[$h]}"
+    if [[ "$(stat -c %d:%i -- "$keep")" == "$(stat -c %d:%i -- "$p")" ]]; then continue; fi
+    if ! cmp -s -- "$keep" "$p"; then continue; fi
+    tmp="$p.link.$$"
+    if ln -- "$keep" "$tmp" 2>/dev/null && mv -f -- "$tmp" "$p"; then
+      n=$(( n + 1 )); bytes=$(( bytes + $(size "$keep") ))
+    else
+      rm -f -- "$tmp"
+    fi
+  done
+  echo "$n $bytes"
+}
+
+carved_files() {   # role, step folder, its manifest.sha256: the carved files in it, as link_identical input
+  awk -v role="$1" -v base="$2" '
+    { h = $1; p = $0; sub(/^[0-9a-f]+ [ *]/, "", p) }
+    p ~ /^\.\/0[1-3]/ && p !~ /(audit\.txt|\.log|\/report\.xml)$/ { print role "\t" h "\t" base "/" substr(p, 3) }' "$3"
+}
+
+dedupe_carved() {   # identical carved files in this run: one copy, the others hard links to it
+  read -r N_DEDUP DEDUP_BYTES < <(carved_files C "$OUTBASE" "$MANIFEST" | link_identical)
+  if (( N_DEDUP )); then
+    info "Stored $N_DEDUP identical carved files once, as hard links ($DEDUP_BYTES bytes not stored twice)."
+  fi
+}
+
 ext_summary() {   # file paths on stdin; counts them by extension, at most $1 lines (0 = all)
   sed -n 's/.*\.\([^./]*\)$/\1/p' | sort | uniq -c | sort -rn \
     | awk -v max="${1:-0}" '
@@ -1513,11 +1680,13 @@ report_mapping() {
     echo "  The carvers ran on unalloc.blkls, so their offsets are positions in that file."
     echo "  1. Offset in unalloc.blkls: the audit.txt offset (foremost, scalpel),"
     echo "     or N * $PHOTOREC_UNIT for a PhotoRec file named f<N>."
-    echo "  2. blkls block = offset / $CLUSTER"
-    echo "  3. Volume cluster: blkcalc -b $SECTOR -o $OFFSET -u <blkls block> \"$IMAGE\""
-    echo "  4. Image byte offset = $OFFSET * $SECTOR + cluster * $CLUSTER"
-    echo "  5. Confirm it is unallocated: ifind -b $SECTOR -o $OFFSET -d <cluster> \"$IMAGE\""
-    echo "     (no inode means unallocated)"
+    echo "  2. blkls unit = offset / $UNIT (rounded down; sleuthkit's data unit on $FSTYPE is"
+    echo "     $UNIT bytes, a $( [[ "$UNIT" == "$CLUSTER" ]] && echo cluster || echo sector ))"
+    echo "  3. Volume unit: blkcalc -b $SECTOR -o $OFFSET -u <blkls unit> \"$IMAGE\""
+    echo "  4. Image byte offset = $OFFSET * $SECTOR + <volume unit> * $UNIT + offset % $UNIT"
+    echo "  5. Which file entry points at it: ifind -b $SECTOR -o $OFFSET -d <volume unit> \"$IMAGE\""
+    echo "     \"Inode not found\" means none does; a number is usually a deleted file's entry"
+    echo "     (check with istat), as the unit is unallocated."
   else
     echo "  The region is one contiguous range, so add its start offset:"
     echo "  - foremost or scalpel audit.txt offset: image byte = offset + $R_BASE"
@@ -1534,6 +1703,9 @@ report_export() {
   echo "                    $DEL_COUNT deleted in 02_deleted/ ($DEL_BYTES bytes)"
   echo "                    including NTFS system files (\$MFT, \$LogFile, ...) and alternate data streams"
   echo "Verification      : $N_VERIFIED verified, $N_SIZE size mismatches, $N_READERR read errors, $N_WRITEERR write errors, $N_FAILED FAILED"
+  if (( N_LINKED )); then
+    echo "Hard links        : $N_LINKED other names of exported files (NTFS hard links), linked to that copy ($LINKED_BYTES bytes not stored twice)"
+  fi
   echo "File hashes       : files.sha256 (check with: sha256sum -c files.sha256)"
   echo "Timestamps set    : $N_MTIME of $N_FILES files, $N_DIRTIMES of $N_DIRS folders"
   echo "Not exported      : $N_REUSED deleted names whose MFT entry was reused, $N_SKIPPED other entries"
@@ -1579,6 +1751,8 @@ report_export() {
   echo "  - write-error    the copy could not be written (full disk, or a name the output"
   echo "                   filesystem refused); details in export_errors.tsv"
   echo "  - FAILED         the copy was written but differs from the image data"
+  echo "  - linked         another name of a file already exported (an NTFS hard link):"
+  echo "                   a hard link to that copy, named in its hardlink_of column"
   echo
   echo "Metadata"
   echo "  - metadata.tsv has a row for every file, stream and folder, and for every entry"
@@ -1705,6 +1879,9 @@ report_carving() {
   fi
   echo
   echo "Duplicate groups  : $DUP_GROUPS (same content carved more than once, listed in duplicates.txt)"
+  if (( ${N_DEDUP:-0} )); then
+    echo "Stored once       : $N_DEDUP carved files are hard links to an identical copy ($DEDUP_BYTES bytes not stored twice)"
+  fi
 }
 
 rebuild_commands() {   # commands that recreate 00_extracted/ byte for byte from the image
@@ -1736,6 +1913,571 @@ remove_extracted() {
   fi
 }
 
+# ---------------------------------------------------------------- all mode (-A)
+
+fs_sectors() {   # length in sectors of the filesystem starting at sector $1, from fsstat
+  fsstat -b "$SECTOR" -o "$1" "$IMAGE" 2>/dev/null \
+    | awk 'match($0, /Total (Sector )?Range: [0-9]+ - [0-9]+/) { n = split(substr($0, RSTART, RLENGTH), w, " "); print w[n] + 1; exit }' \
+    || true
+}
+
+covered() {   # true if sector $1 lies in a filesystem already planned for export, or is its backup boot sector
+  local fs fstart flen
+  for fs in "${KNOWN_FS[@]}"; do
+    IFS='|' read -r fstart flen <<< "$fs"
+    # The NTFS backup boot sector sits in the sector just past the filesystem's own range.
+    if (( $1 >= fstart && $1 <= fstart + flen )); then return 0; fi
+  done
+  return 1
+}
+
+plan_all() {   # reads the partition table; fills CARVE_VOLS, REGIONS and EXPORTS with "start|sectors|description"
+  local slot start len desc fstype total row flen
+  CARVE_VOLS=() REGIONS=() EXPORTS=() KNOWN_FS=() LAYOUT=() FOUND_FS=()
+  local -a rows=()
+  mapfile -t rows < <(mmls -b "$SECTOR" "$IMAGE" 2>/dev/null \
+    | awk '$3 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+$/ && $5 + 0 > 0 {
+             d = ""; for (i = 6; i <= NF; i++) d = d (d == "" ? "" : " ") $i
+             printf "%s\t%d\t%d\t%s\n", $2, $3, $5, d }' || true)
+  if (( ${#rows[@]} == 0 )); then   # no partition table: the image is one volume, or raw space
+    total=$(( $(size "$IMAGE") / SECTOR ))
+    rows=("whole"$'\t'"0"$'\t'"$total"$'\t'"whole image, no partition table")
+  fi
+  for row in "${rows[@]}"; do
+    IFS=$'\t' read -r slot start len desc <<< "$row"
+    if [[ "$slot" == "Meta" ]]; then LAYOUT+=("meta|$start|$len|$desc|"); continue; fi
+    fstype="$(fsstat -b "$SECTOR" -o "$start" -t "$IMAGE" 2>/dev/null || true)"
+    if [[ "$slot" == "-------" ]]; then LAYOUT+=("unalloc|$start|$len|${desc:-Unallocated}|$fstype")
+    else LAYOUT+=("part|$start|$len|${desc:-partition $slot}|$fstype"); fi
+    if [[ "$slot" == "-------" ]]; then   # space outside every partition
+      # Carved whole as raw space; a filesystem starting here is only exported,
+      # since the region step already carves all of its clusters.
+      REGIONS+=("$start|$len|unallocated space")
+      if [[ -n "$fstype" ]]; then
+        flen="$(fs_sectors "$start")"
+        EXPORTS+=("$start|${flen:-$len}|$fstype filesystem left in unallocated space")
+        KNOWN_FS+=("$start|${flen:-$len}")
+        FOUND_FS+=("$start|${flen:-$len}|$fstype|$start|it starts where the unallocated range starts")
+      fi
+    elif [[ "$fstype" =~ ^(ntfs|fat12|fat16|fat32|exfat)$ ]]; then
+      CARVE_VOLS+=("$start|$len|$fstype, ${desc:-volume}")
+      EXPORTS+=("$start|$len|$fstype, ${desc:-volume}")
+    elif [[ -n "$fstype" ]]; then
+      EXPORTS+=("$start|$len|$fstype, ${desc:-volume}")
+    else
+      REGIONS+=("$start|$len|${desc:-partition}, no filesystem")
+    fi
+  done
+  # The largest volume first: its step runs bulk_extractor on the whole image.
+  if (( ${#CARVE_VOLS[@]} > 1 )); then
+    mapfile -t CARVE_VOLS < <(printf '%s\n' "${CARVE_VOLS[@]}" | sort -t'|' -k2,2nr)
+  fi
+}
+
+run_step() {   # step folder under ALL_ROOT (carved/NN_... or extracted/NN_...), description, then the step's own options
+  local name="$1" what="$2" rc
+  shift 2
+  STEP_NAMES+=("$name"); STEP_WHAT+=("$what")
+  echo
+  info "Step $(( ${#STEP_NAMES[@]} )) of $STEP_TOTAL, $name: $what."
+  if CARVE_ALL_PARENT_SHA="$PRE_SHA" CARVE_ALL_PARENT_RUN="$RUN_NAME" \
+       bash "$SELF" -i "$IMAGE" -o "$ALL_ROOT/$name" -b "$SECTOR" -j "$THREADS" "$@"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  STEP_RC+=("$rc")
+  if (( rc == 130 )); then die "Interrupted during step $name." 130; fi
+  if (( rc )); then warn "Step $name exited with status $rc; carrying on with the next step. See $ALL_ROOT/$name/carve.log."; fi
+}
+
+run_all() {
+  RUN_START=$SECONDS
+  local entry start len desc be_dir="" n=0 nc=0 ne=0 planned
+  local -a common=() carve=() exportf=()
+  STEP_NAMES=() STEP_WHAT=() STEP_RC=()
+  plan_all
+  STEP_TOTAL=$(( ${#CARVE_VOLS[@]} + ${#REGIONS[@]} + ${#EXPORTS[@]} ))
+  (( STEP_TOTAL )) || die "mmls and fsstat found nothing to carve or export in this image. Check -b."
+  info "Plan: free space of ${#CARVE_VOLS[@]} volume(s) to carve, ${#REGIONS[@]} range(s) to carve as raw space, ${#EXPORTS[@]} filesystem(s) to export."
+
+  if (( VERBOSE )); then common+=(-v); fi
+  if (( NO_SCALPEL_ASKED )); then carve+=(-C); fi   # a missing scalpel is reported by each step
+  # No second copies: each carving step deletes the data it extracted from the
+  # image once it succeeds (its report keeps the command and hash to rebuild it),
+  # and with -I each export keeps only export.img once the image is verified.
+  carve+=(-D)
+  if (( DO_IMAGE )); then exportf+=(-I -D); fi
+
+  # Exports first, so the files are there to work on while the carving runs.
+  # Filesystems the region steps find are exported after those steps.
+  planned=${#EXPORTS[@]}
+  for entry in "${EXPORTS[@]}"; do
+    IFS='|' read -r start len desc <<< "$entry"
+    ne=$(( ne + 1 ))
+    run_step "extracted/$(printf '%02d' "$ne")_files_$start" "export the files of the $desc at sector $start" \
+      -E -p "$start" "${exportf[@]}" "${common[@]}"
+  done
+
+  for entry in "${CARVE_VOLS[@]}"; do
+    IFS='|' read -r start len desc <<< "$entry"
+    n=$(( n + 1 )); nc=$(( nc + 1 ))
+    local vflags=("${carve[@]}")
+    if (( DO_SLACK )); then vflags+=(-S); fi
+    # bulk_extractor scans the whole image, so only the first volume step runs it.
+    if (( ! DO_BE || n > 1 )); then vflags+=(-B); fi
+    run_step "carved/$(printf '%02d' "$nc")_unalloc_$start" "carve the free space of $desc at sector $start" \
+      -p "$start" "${vflags[@]}" "${common[@]}"
+    if [[ -z "$be_dir" && -d "$ALL_ROOT/${STEP_NAMES[-1]}/04_bulk_extractor" ]]; then
+      be_dir="$ALL_ROOT/${STEP_NAMES[-1]}/04_bulk_extractor"
+      BE_DIR="$be_dir"
+    fi
+  done
+
+  for entry in "${REGIONS[@]}"; do
+    IFS='|' read -r start len desc <<< "$entry"
+    nc=$(( nc + 1 ))
+    local rflags=("${carve[@]}")
+    if [[ -n "$be_dir" ]]; then rflags+=(-X "$be_dir"); elif (( ! DO_BE )); then rflags+=(-B); fi
+    run_step "carved/$(printf '%02d' "$nc")_region_$start" "carve sectors $start-$(( start + len - 1 )) ($desc) as raw space" \
+      -r "$start:$len" "${rflags[@]}" "${common[@]}"
+  done
+
+  discover_filesystems
+
+  for entry in "${EXPORTS[@]:planned}"; do
+    IFS='|' read -r start len desc <<< "$entry"
+    ne=$(( ne + 1 ))
+    run_step "extracted/$(printf '%02d' "$ne")_files_$start" "export the files of the $desc at sector $start" \
+      -E -p "$start" "${exportf[@]}" "${common[@]}"
+  done
+}
+
+discover_filesystems() {   # filesystems at boot sectors the region steps found, not yet planned
+  local f isec type fstype flen found=0
+  for f in "$ALL_ROOT"/carved/*_region_*/05_sigfind/boot_sectors.tsv; do
+    [[ -f "$f" ]] || continue
+    while IFS=$'\t' read -r _ isec type; do
+      case "$type" in NTFS|exFAT|FAT32|FAT12/16) ;; *) continue ;; esac   # BitLocker cannot be read
+      if covered "$isec"; then continue; fi
+      fstype="$(fsstat -b "$SECTOR" -o "$isec" -t "$IMAGE" 2>/dev/null || true)"
+      [[ -n "$fstype" ]] || continue   # a stray or damaged boot sector
+      flen="$(fs_sectors "$isec")"
+      EXPORTS+=("$isec|${flen:-1}|$fstype filesystem found by its boot sector in unallocated space")
+      KNOWN_FS+=("$isec|${flen:-1}")
+      FOUND_FS+=("$isec|${flen:-1}|$fstype|$(basename "$(dirname "$(dirname "$f")")")|the region step found its boot sector")
+      found=$(( found + 1 ))
+    done < <(tail -n +2 "$f")
+  done
+  if (( found )); then
+    STEP_TOTAL=$(( STEP_TOTAL + found ))
+    info "The region steps found $found more filesystem(s) in unallocated space; their files are exported too."
+  fi
+}
+
+step_results() {   # the main results of one step, from its REPORT.txt
+  local r="$1/REPORT.txt"
+  if [[ ! -f "$r" ]]; then echo "no REPORT.txt: the step did not finish; see its carve.log"; return 0; fi
+  awk '
+    /^[A-Za-z][^:]*:$/                  { sec = substr($0, 1, length($0) - 1); next }
+    /^    total: /                      { carved = carved (carved == "" ? "" : ", ") sec " " $2; next }
+    /^    (failed|not run|exited)/      { carved = carved (carved == "" ? "" : ", ") sec " " substr($0, 5); next }
+    /^Exported files/                   { print; more = 1; next }
+    more && /^  +[0-9]+ deleted/        { sub(/^ +/, ""); print "                    " $0; more = 0; next }
+                                        { more = 0 }
+    /^Verification  / || /^Shortened names/ { print; next }
+    /^Duplicate groups/ && $4 != "0"    { print; next }
+    /^(Stored once|Hard links) /        { print; next }
+    /^Exported folders .*ignored/       { print; next }
+    /^    (NTFS|exFAT|FAT32|FAT12\/16|BitLocker) +region sector/ { print "Boot sector: " substr($0, 5); next }
+    /holds no data/                     { print; next }
+    END { if (carved != "") print "Carved: " carved }' "$r"
+}
+
+human() {   # bytes as KiB, MiB, GiB or TiB
+  awk -v b="$1" 'BEGIN { split("bytes KiB MiB GiB TiB", u, " "); i = 1
+    while (b >= 1024 && i < 5) { b /= 1024; i++ }
+    printf (i == 1 ? "%d %s" : "%.1f %s"), b, u[i] }'
+}
+
+fs_label() {   # a filesystem's volume label, if it has one
+  fsstat -b "$SECTOR" -o "$1" "$IMAGE" 2>/dev/null \
+    | awk -F': *' '/^Volume (Name|Label \(Boot Sector\)):/ { gsub(/ +$/, "", $2); if ($2 != "" && $2 != "NO NAME") { print $2; exit } }' || true
+}
+
+fs_desc() {   # "NTFS, label "Data"" for the filesystem at sector $1 of type $2
+  local label
+  label="$(fs_label "$1")"
+  printf '%s%s' "${2^^}" "${label:+, label \"$label\"}"
+}
+
+fs_or_none() {   # fs_desc, or a note that sleuthkit found no filesystem
+  if [[ -n "$2" ]]; then fs_desc "$1" "$2"; else printf 'no filesystem sleuthkit can read'; fi
+}
+
+find_step() {   # index of the step of kind $1 (unalloc, region, files) at sector $2, if any
+  local i n
+  for i in "${!STEP_NAMES[@]}"; do
+    n="${STEP_NAMES[$i]##*/}"; n="${n#*_}"
+    if [[ "${n%_*}" == "$1" && "${n##*_}" == "$2" ]]; then echo "$i"; return 0; fi
+  done
+}
+
+step_ref() {   # "carved/02_unalloc_2048 [ok]" and the step's results, indented by $2 spaces
+  local i="$1" pad state
+  pad="$(printf '%*s' "$2" '')"
+  if (( STEP_RC[i] )); then state="FAILED, exit ${STEP_RC[$i]}"; else state="ok"; fi
+  printf '%s%s [%s]\n' "$pad" "${STEP_NAMES[$i]}" "$state"
+  step_results "$ALL_ROOT/${STEP_NAMES[$i]}" | sed "s/^/$pad    /"
+}
+
+region_hits() {   # what each boot sector found in the region step $1 is, and what was done with it
+  local tsv="$ALL_ROOT/${STEP_NAMES[$1]}/05_sigfind/boot_sectors.tsv" isec type fs fstart flen ftype other=0 k
+  [[ -f "$tsv" ]] || return 0
+  while IFS=$'\t' read -r _ isec type; do
+    case "$type" in
+      NTFS|exFAT|FAT32|FAT12/16)
+        for fs in "${FOUND_FS[@]}"; do
+          IFS='|' read -r fstart flen ftype _ <<< "$fs"
+          if (( isec == fstart )); then
+            printf '      Sector %s: %s filesystem, %s. Its files were exported:\n' "$isec" "$(fs_desc "$isec" "$ftype")" "$(human $(( flen * SECTOR )))"
+            k="$(find_step files "$isec")"; if [[ -n "$k" ]]; then step_ref "$k" 8; fi
+            printf '        Not carved again: the region carve above already covers its space.\n'
+            continue 2
+          elif (( isec > fstart && isec <= fstart + flen )); then
+            printf '      Sector %s: %s boot sector inside the filesystem at sector %s (its backup copy); nothing more to do.\n' "$isec" "$type" "$fstart"
+            continue 2
+          fi
+        done
+        printf '      Sector %s: %s boot sector, but no filesystem sleuthkit can read behind it (damaged or\n' "$isec" "$type"
+        printf '        partly overwritten). Its space was carved as raw data with the rest of the region.\n' ;;
+      BitLocker)
+        printf '      Sector %s: BitLocker volume header. The volume cannot be read without its recovery key,\n' "$isec"
+        printf '        so it was only carved as raw data, which finds nothing in encrypted space.\n' ;;
+      *) other=$(( other + 1 )) ;;
+    esac
+  done < <(tail -n +2 "$tsv")
+  if (( other )); then printf '      %s other sector(s) end in 0x55AA: MBR copies or chance matches, not filesystems.\n' "$other"; fi
+}
+
+meta_inside() {   # the partition table structures within sectors $1 .. $1 + $2 - 1
+  local row kind start len desc list="" span
+  for row in "${LAYOUT[@]}"; do
+    IFS='|' read -r kind start len desc _ <<< "$row"
+    if [[ "$kind" == "meta" ]] && (( start >= $1 && start < $1 + $2 )); then
+      span="$start"
+      if (( len > 1 )); then span+="-$(( start + len - 1 ))"; fi
+      list+="${list:+, }$desc ($span)"
+    fi
+  done
+  if [[ -n "$list" ]]; then printf '    Holds the partition table structures: %s.\n' "$list"; fi
+}
+
+report_layout() {   # every part of the disk in order: what it is, what was done with it, and why
+  local row kind start len desc fstype end k k2 r rstart rlen
+  echo "Disk layout: what each part of the disk is, what was done with it, and why"
+  echo "  (sectors of $SECTOR bytes, as listed by mmls; step folders are under $ALL_ROOT)"
+  for row in "${LAYOUT[@]}"; do
+    IFS='|' read -r kind start len desc fstype <<< "$row"
+    end=$(( start + len - 1 ))
+    case "$kind" in
+      meta)
+        # Listed under the range that holds it; on its own only if no range does.
+        for r in "${REGIONS[@]}"; do
+          IFS='|' read -r rstart rlen _ <<< "$r"
+          if (( start >= rstart && start < rstart + rlen )); then continue 2; fi
+        done
+        printf '\n  Sectors %s-%s: %s (partition table structure)\n' "$start" "$end" "$desc" ;;
+      part|unalloc)
+        echo
+        if [[ "$kind" == "part" ]]; then
+          printf '  Sectors %s-%s (%s): %s, %s\n' "$start" "$end" "$(human $(( len * SECTOR )))" "$desc" \
+            "$(fs_or_none "$start" "$fstype")"
+        else
+          printf '  Sectors %s-%s (%s): unallocated, outside every partition\n' "$start" "$end" "$(human $(( len * SECTOR )))"
+        fi
+        meta_inside "$start" "$len"
+        k="$(find_step unalloc "$start")"; k2="$(find_step files "$start")"
+        if [[ "$kind" == "part" && -n "$k" && -n "$k2" ]]; then
+          echo "    Done: both. Files exported by name, and free space carved."
+          echo "    Why: sleuthkit reads its ${fstype^^} filesystem, so its files are exported with their names,"
+          echo "      folders and metadata, deleted ones included; its free space is carved for the remains of"
+          echo "      deleted files whose metadata is gone."
+          echo "    Exported:"; step_ref "$k2" 6
+          echo "    Carved:"; step_ref "$k" 6
+        elif [[ "$kind" == "part" && -n "$k2" ]]; then
+          echo "    Done: files exported by name."
+          echo "    Why: sleuthkit reads its ${fstype^^} filesystem, so its files are exported; free-space carving"
+          echo "      covers NTFS, FAT and exFAT only."
+          echo "    Exported:"; step_ref "$k2" 6
+        else
+          k="$(find_step region "$start")"
+          echo "    Done: carved as raw space, and searched for boot sectors."
+          if [[ "$kind" == "part" ]]; then
+            echo "    Why: sleuthkit finds no filesystem in it (it may be empty, encrypted or damaged), so the"
+            echo "      whole partition is carved as raw data."
+          else
+            echo "    Why: no partition covers it, and deleted partitions and old data can remain in such space,"
+            echo "      so it is carved as raw data and searched for leftover filesystems."
+          fi
+          if [[ -n "$k" ]]; then
+            echo "    Carved:"; step_ref "$k" 6
+            if [[ -f "$ALL_ROOT/${STEP_NAMES[$k]}/05_sigfind/boot_sectors.tsv" ]]; then
+              echo "    Found inside:"
+              region_hits "$k"
+            fi
+          fi
+        fi ;;
+    esac
+  done
+}
+
+report_findings() {   # totals across every step
+  local parts=0 un=0 unbytes=0 row kind start len desc fstype fs fstart flen ftype why f
+  for row in "${LAYOUT[@]}"; do
+    IFS='|' read -r kind start len desc fstype <<< "$row"
+    case "$kind" in part) parts=$(( parts + 1 )) ;; unalloc) un=$(( un + 1 )); unbytes=$(( unbytes + len * SECTOR )) ;; esac
+  done
+  echo "Summary of findings"
+  echo
+  echo "  Partitions        : $parts in the partition table, and $un unallocated range(s) outside them ($(human "$unbytes"))"
+  for row in "${LAYOUT[@]}"; do
+    IFS='|' read -r kind start len desc fstype <<< "$row"
+    [[ "$kind" == "part" ]] || continue
+    printf '                      - %s at sector %s, %s: %s\n' "$desc" "$start" "$(human $(( len * SECTOR )))" \
+      "$(fs_or_none "$start" "$fstype")"
+  done
+  if (( ${#FOUND_FS[@]} )); then
+    echo "  Hidden filesystems: ${#FOUND_FS[@]} found in unallocated space, outside the partition table:"
+    for fs in "${FOUND_FS[@]}"; do
+      IFS='|' read -r fstart flen ftype _ why <<< "$fs"
+      printf '                      - %s at sector %s, %s (%s)\n' "$(fs_desc "$fstart" "$ftype")" "$fstart" "$(human $(( flen * SECTOR )))" "$why"
+    done
+  else
+    echo "  Hidden filesystems: none found in unallocated space"
+  fi
+  # Exported files, from every export step's metadata.tsv.
+  local -a metas=()
+  for f in "$ALL_ROOT"/extracted/*/03_filesystem/metadata.tsv; do
+    if [[ -f "$f" ]]; then metas+=("$f"); fi
+  done
+  if (( ${#metas[@]} )); then
+    awk -F'\t' -v n="${#metas[@]}" '
+      FNR == 1 || $5 != "file" { next }
+      { if ($4 == "deleted") { d++; db += $7 } else { a++; ab += $7 }; st[$1]++ }
+      function h(b,  i, u) { split("bytes KiB MiB GiB TiB", u, " "); i = 1; while (b >= 1024 && i < 5) { b /= 1024; i++ }; return sprintf(i == 1 ? "%d %s" : "%.1f %s", b, u[i]) }
+      END {
+        printf "  Files exported    : %d allocated (%s) and %d deleted (%s), from %d filesystem(s)\n", a, h(ab), d, h(db), n
+        printf "                      %d verified, %d stored once as hard links (other names of one file),\n", st["verified"], st["linked"]
+        printf "                      %d size mismatches, %d read errors, %d write errors, %d FAILED\n", st["size-mismatch"], st["read-error"], st["write-error"], st["FAILED"]
+      }' "${metas[@]}"
+  else
+    echo "  Files exported    : none"
+  fi
+  # Carved files, from every carving step's manifest.
+  local -a mans=()
+  for f in "$ALL_ROOT"/carved/*/manifest.sha256; do
+    if [[ -f "$f" ]]; then mans+=("$f"); fi
+  done
+  if (( ${#mans[@]} )); then
+    for f in "${mans[@]}"; do carved_files C "$(dirname "$f")" "$f"; done \
+      | awk -F'\t' '
+          { n++; u[$2] = 1; p = $3; sub(/.*\//, "", p); e = (p ~ /\.[^.]+$/) ? p : ""; sub(/.*\./, "", e); if (e == "") e = "(none)"; t[e]++ }
+          END {
+            for (h in u) nu++
+            printf "  Files carved      : %d, with %d distinct contents (the rest are the same file found again)\n", n, nu
+            m = 0; for (e in t) { k[++m] = e }
+            for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) if (t[k[j]] > t[k[i]]) { x = k[i]; k[i] = k[j]; k[j] = x }
+            line = ""; for (i = 1; i <= m && i <= 12; i++) line = line (i > 1 ? ", " : "") k[i] " " t[k[i]]
+            if (m > 12) line = line ", and " (m - 12) " more types"
+            if (n) printf "                      by type: %s\n", line
+          }'
+  else
+    echo "  Files carved      : none"
+  fi
+  if [[ -n "${BE_DIR:-}" ]]; then
+    echo "  bulk_extractor    : features found in the whole image ($BE_DIR):"
+    for f in email url domain ip telephone ccn gps exif; do
+      if [[ -s "$BE_DIR/$f.txt" ]]; then
+        printf '                      %-10s %s\n' "$f" "$(grep -vc '^#' "$BE_DIR/$f.txt" || true)"
+      fi
+    done
+  else
+    echo "  bulk_extractor    : not run (skipped with -B, or not installed)"
+  fi
+  echo "  Stored once       : ${N_DEDUP:-0} carved file(s) are hard links to an identical file of another step,"
+  echo "                      so $(human "${DEDUP_BYTES:-0}") is not stored twice; the data each carving step copied out of"
+  echo "                      the image to carve it was deleted once the step succeeded"
+  if (( ALL_FAILED )); then
+    echo "  Failed steps      : $ALL_FAILED of ${#STEP_NAMES[@]}; see the disk layout below and their carve.log"
+  fi
+}
+
+report_method() {
+  cat <<'EOF'
+How it was found
+
+  Partitions  mmls read the partition table; fsstat identified the filesystem at the start of each
+              partition and of each range outside them.
+  Exported    fls listed every file and folder, deleted ones included; istat read each one's
+              metadata and timestamps; icat read its data, which was hashed as it left the image and
+              again once written. Several names of one file (NTFS hard links) were read once.
+  Carved      Volume steps: blkls copied out the filesystem's unallocated clusters (and file slack
+              with -S); foremost, PhotoRec and scalpel searched them for file signatures. Region
+              steps: dd copied out the range; ent profiled its entropy, so a range of only zeros or
+              one fill byte was not carved; sigfind searched it for boot sectors; then the same
+              carvers ran. bulk_extractor scanned the whole image once for emails, URLs and similar.
+  Found       A boot sector found in a range was followed up with fsstat; a filesystem it could read
+              was exported by name.
+  Stored once Identical carved files (same SHA-256, confirmed with cmp) were replaced by hard links to
+              one copy, preferring an exported file. Exported files are never replaced.
+EOF
+}
+
+write_all_report() {
+  local i rc state dur
+  ALL_FAILED=0
+  for rc in "${STEP_RC[@]}"; do
+    if (( rc )); then ALL_FAILED=$(( ALL_FAILED + 1 )); fi
+  done
+  dur=$(( SECONDS - ${RUN_START:-0} ))
+  {
+    echo "Forensic report, whole disk (carve_all_win.sh -A)"
+    echo
+    echo "Date (UTC)        : $(ts), run took $(( dur / 3600 )) h $(( dur % 3600 / 60 )) min"
+    echo "Script            : carve_all_win.sh $VERSION"
+    echo "Examiner          : ${SUDO_USER:-$(id -un)}@$(hostname)"
+    echo "Image             : $IMAGE ($(human "$(size "$IMAGE")"))"
+    echo "Sector size       : $SECTOR bytes"
+    echo "Image SHA-256     : $PRE_SHA"
+    echo "Expected SHA-256  : $EXPECT_RESULT"
+    echo "Integrity         : $INTEGRITY"
+    echo "                    (hashed before the first step and after the last; the steps rely on these)"
+    echo "Carved output     : $ALL_ROOT/carved/"
+    echo "Extracted files   : $ALL_ROOT/extracted/"
+    echo
+    report_findings
+    echo
+    report_layout
+    echo
+    report_method
+    echo
+    echo "Steps in the order they ran"
+    for i in "${!STEP_NAMES[@]}"; do
+      rc="${STEP_RC[$i]}"
+      if (( rc )); then state="FAILED, exit $rc"; else state="ok"; fi
+      printf '  %-28s %-14s %s\n' "${STEP_NAMES[$i]}" "[$state]" "${STEP_WHAT[$i]}"
+    done
+    echo "  Each step folder has its own REPORT.txt (with how to map each file back to the image),"
+    echo "  carve.log and manifest.sha256."
+    echo
+    echo "Partition table as read (mmls):"
+    mmls -b "$SECTOR" "$IMAGE" 2>&1 | sed 's/^/    /' || true
+    echo
+    echo "Checking the output"
+    echo "  $RUN_NAME.sha256, next to carved/ and extracted/, lists the SHA-256 of every file this run"
+    echo "  wrote: carved/, extracted/ (each name of a hard-linked file included) and this folder, its log"
+    echo "  and debug trace too, as it is written once they are closed. From $ALL_ROOT:"
+    echo "    sha256sum -c $RUN_NAME.sha256.sha256 && sha256sum -c --quiet $RUN_NAME.sha256"
+    echo "  Each step folder's own manifest.sha256 checks that step alone."
+    echo "  review_bundle.tar.gz holds every step's reports, logs, metadata and debug/, without the"
+    echo "  recovered files. It still holds case data (names, paths, URLs)."
+  } | tee "$REPORT"
+}
+
+make_bundle() {   # reports, logs and metadata of every step, without the recovered files
+  ( cd "$ALL_ROOT" && find "$RUN_NAME" carved extracted -type f \( -path '*/debug/*' -o -name REPORT.txt -o -name carve.log \
+        -o -name 'manifest.sha256*' -o -name duplicates.txt -o -name entropy_map.tsv -o -name audit.txt \
+        -o -name photorec.log -o -path '*/05_sigfind/*' -o -name INCOMPLETE -o -name scalpel_custom.conf \
+        -o -path '*/03_filesystem/metadata.tsv' -o -path '*/03_filesystem/fsstat.txt' \
+        -o -path '*/03_filesystem/*errors*' -o -path '*/03_filesystem/shortened_names.tsv' \) \
+        ! -name review_bundle.tar.gz -print0 \
+      | sort -z | tar --null -T - -czf "$RUN_NAME/review_bundle.tar.gz" ) \
+    || warn "Could not build review_bundle.tar.gz."
+}
+
+dedupe_input() {   # link_identical input for -A: every exported file (kept), then every carved file
+  local d
+  for d in "$ALL_ROOT"/extracted/*/; do
+    if [[ -f "$d/files.sha256" ]]; then
+      awk -v base="${d%/}" '{ h = $1; p = $0; sub(/^[0-9a-f]+ [ *]/, "", p); print "K\t" h "\t" base "/" p }' "$d/files.sha256"
+    fi
+  done
+  for d in "$ALL_ROOT"/carved/*/; do
+    if [[ -f "$d/manifest.sha256" ]]; then carved_files C "${d%/}" "$d/manifest.sha256"; fi
+  done
+}
+
+dedupe_all() {   # across steps: carved files identical to an exported file or to a carve of another step
+  read -r N_DEDUP DEDUP_BYTES < <(dedupe_input | link_identical)
+  if (( N_DEDUP )); then
+    info "Stored $N_DEDUP carved files once across steps, as hard links to an identical exported or carved file ($DEDUP_BYTES bytes not stored twice)."
+  fi
+}
+
+finish_logging() {   # -A: stop writing carve.log and the trace, so they can be hashed
+  local i
+  if (( VERBOSE )); then set +x; exec {TRACE_FD}>&-; fi
+  exec 1>&"$ORIG_OUT" 2>&"$ORIG_ERR"
+  # tee ends once nothing writes to it any more; give it a moment to write its last lines.
+  for i in $(seq 1 100); do
+    kill -0 "$TEE_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+}
+
+write_root_manifest() {   # OUTDIR/<run>.sha256: every file this run wrote, paths relative to OUTDIR
+  local m d tmp="$ROOT_MANIFEST.tmp" extra="$ROOT_MANIFEST.extra"
+  # The hashes the steps already took (the exported files' as they were written),
+  # rebased onto OUTDIR; sha256sum escapes odd names with a leading backslash.
+  for m in "$ALL_ROOT"/carved/*/manifest.sha256 "$ALL_ROOT"/extracted/*/manifest.sha256; do
+    if [[ ! -f "$m" ]]; then continue; fi
+    d="$(dirname "$m")"
+    awk -v pre="${d#"$ALL_ROOT"/}/" '{
+        esc = (substr($0, 1, 1) == "\\") ? "\\" : ""
+        h = $1; if (esc != "") h = substr(h, 2)
+        p = $0; sub(/^\\?[0-9a-f]+ [ *]/, "", p); sub(/^\.\//, "", p)
+        print esc h "  " pre p }' "$m"
+  done > "$tmp"
+  # Then everything the step manifests leave out: each step's REPORT.txt, carve.log,
+  # manifests and debug/, and this run's own folder, all small and final by now.
+  ( cd "$ALL_ROOT" && LC_ALL=C comm -23 <(find carved extracted "$RUN_NAME" -type f | LC_ALL=C sort) \
+        <(sed 's/^\\\{0,1\}[0-9a-f]\{64\}  //' "$tmp" | LC_ALL=C sort -u) \
+      | tr '\n' '\0' | xargs -0 -r sha256sum ) > "$extra"
+  LC_ALL=C sort -k2 "$tmp" "$extra" > "$ROOT_MANIFEST"
+  rm -f -- "$tmp" "$extra"
+  ( cd "$ALL_ROOT" && sha256sum "$(basename "$ROOT_MANIFEST")" ) > "$ROOT_MANIFEST.sha256"
+}
+
+main_all() {
+  timed hash_image_before
+  timed run_all
+  echo
+  timed hash_image_after
+  timed dedupe_all
+  ROOT_MANIFEST="$ALL_ROOT/$RUN_NAME.sha256"
+  write_all_report
+  rm -f "$OUTBASE/INCOMPLETE"
+  make_bundle
+  local rc=0
+  if (( ! INTEGRITY_OK )); then
+    rc=2; warn "The image hash changed during the run. Treat the outputs as unreliable."
+  elif (( ALL_FAILED )); then
+    rc=1; warn "$ALL_FAILED of ${#STEP_NAMES[@]} steps failed; see REPORT.txt and their carve.log."
+  fi
+  info "Finished $(ts). Report: $REPORT"
+  info "Writing $(basename "$ROOT_MANIFEST"), the hash of every file this run wrote; check from $ALL_ROOT with:"
+  info "  sha256sum -c $(basename "$ROOT_MANIFEST").sha256 && sha256sum -c --quiet $(basename "$ROOT_MANIFEST")"
+  # Nothing more goes into the log or the trace, so they can be hashed too.
+  finish_logging
+  write_root_manifest
+  if [[ -n "${SUDO_USER:-}" ]]; then
+    chown -R "$SUDO_USER": "$OUTBASE" "$ALL_ROOT/carved" "$ALL_ROOT/extracted" "$ROOT_MANIFEST" "$ROOT_MANIFEST.sha256"
+  fi
+  printf '%s INFO  %s lists %s files.\n' "$(date -u +%T)" "$ROOT_MANIFEST" "$(wc -l < "$ROOT_MANIFEST")"
+  exit "$rc"
+}
+
 # ---------------------------------------------------------------- main
 
 main() {
@@ -1751,6 +2493,7 @@ main() {
     write_environment
     info "Verbose: trace, environment, timings and tool output go to $DEBUG_DIR."
   fi
+  if [[ "$MODE" == "all" ]]; then main_all; fi   # main_all exits
   timed hash_image_before
 
   SKIP_CARVING=0
@@ -1778,6 +2521,7 @@ main() {
   timed hash_image_after
   remove_exported_folders
   timed write_manifest
+  if [[ "$MODE" != "export" ]]; then timed dedupe_carved; fi
   remove_extracted
   write_report
 

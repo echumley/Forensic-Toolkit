@@ -10,11 +10,43 @@ Runs several file carvers over a raw disk image in one pass, or exports a volume
 
 ## How it works
 
-`carve_all_win.sh` has two carving modes and an export mode.
+`carve_all_win.sh` has two carving modes and an export mode, and an all mode (`-A`) that runs them over the whole disk in one command.
 
-**Volume mode** (default, or `-p <start sector>`) carves the free space inside an NTFS volume:
+**All mode** (`-A`) is the one to use for a whole disk. It reads the partition table with `mmls` and runs one step for each target, each in its own numbered folder: carving steps under `OUTDIR/carved/`, file exports under `OUTDIR/extracted/`.
 
-1. Finds the largest NTFS partition, or uses the one given with `-p`. Other filesystems are refused; export those with export mode or carve them with region mode.
+| Target | Step |
+|---|---|
+| Each NTFS, FAT or exFAT volume, such as C:, recovery and the EFI partition | carve its free space (volume mode), then export its files (export mode) |
+| Each other filesystem sleuthkit can read | export its files |
+| Each partition without a filesystem (such as the Microsoft reserved partition) and each unallocated range | carve it as raw space (region mode) |
+| A filesystem left in an unallocated range, such as a deleted partition: one that starts where the range starts, or one at a boot sector the region step finds inside it | also export its files (not carved again: the region step already carved all of its space) |
+
+The steps run in this order, so the files are there to work on while the carving runs: first the exports of every filesystem in the partition table (and of one that starts an unallocated range), then the free-space carving of each volume, largest first, then the ranges carved as raw space, and last the exports of any filesystems those found. Each step's output can be used as soon as that step finishes.
+
+The image is hashed once before the first step and once after the last, rather than twice per step. bulk_extractor runs once, on the whole image, in the first volume step, and the region steps filter its output. A boot sector found inside a range is only used if `fsstat` can read a filesystem there and it is not part of one already planned (an NTFS volume's backup boot sector, in its last sector, is not counted again). `-S`, `-B`, `-C`, `-I` and `-v` are passed to the steps they apply to.
+
+Nothing is stored twice:
+- Each carving step deletes `00_extracted/`, its copy of the space it carved, once it succeeds. Its `REPORT.txt` keeps the command and hash to rebuild it from the image.
+- With `-I`, each export step keeps only `export.img` once the image is verified through a read-only mount (`-I -D`). If it cannot be mounted, as over SSH, both are kept and the report says so.
+- Carved files identical to a file exported by another step, or carved again by another step, are stored once, as hard links (see [Stored once](#stored-once)). A step that fails does not stop the others; the run then exits with status 1. The run's own folder, `OUTDIR/carve_all_run_<UTC timestamp>/`, holds the log, `review_bundle.tar.gz` with every step's reports, logs and metadata (without the recovered files), and the root `REPORT.txt`, which covers the whole disk:
+
+- **Summary of findings:** the partitions and their filesystems and labels; hidden filesystems found in unallocated space; files exported (allocated and deleted, with verification counts); files carved (how many, how many distinct, by type); bulk_extractor's feature counts; and what was stored once.
+- **Disk layout:** every part of the disk in order, including the partition table structures and the unallocated gaps, each with its size, filesystem and label, what was done with it (files exported, free space carved, both, or carved as raw space), why, and the results of the steps that did it. Under each range carved as raw space, every boot sector found in it is listed with what it turned out to be: a filesystem whose files were exported, a backup boot sector, BitLocker, or a boot sector with nothing readable behind it.
+- **How it was found:** the method and tools behind each kind of step.
+- The steps in the order they ran, the partition table as `mmls` read it, and how to check the output against the manifests.
+
+Everything an `-A` run writes is listed, with its SHA-256, in `carve_all_run_<UTC timestamp>.sha256` next to `carved/` and `extracted/`: every carved and exported file (each name of a hard-linked file included), every step's reports and logs, and the run folder with its log and debug trace, which are closed before the list is written. The exported and carved files' hashes are the ones the steps took (an exported file's as it was written), so nothing large is read again. Check the whole run from `OUTDIR`:
+
+```bash
+cd OUTDIR
+sha256sum -c carve_all_run_<UTC timestamp>.sha256.sha256 && sha256sum -c --quiet carve_all_run_<UTC timestamp>.sha256
+```
+
+With `-A`, `-o` names the folder that gets `carved/`, `extracted/` and the run folder. It may already hold other work, such as a case's `exports/` folder; only `carved/` and `extracted/` must be empty or absent, so a second run into the same place is refused rather than mixed in.
+
+**Volume mode** (default, or `-p <start sector>`) carves the free space inside an NTFS, FAT or exFAT volume:
+
+1. Finds the largest NTFS partition, or uses the one given with `-p`, which may also be FAT12/16/32 or exFAT. Other filesystems are refused; export those with export mode or carve them with region mode.
 2. Extracts the volume's unallocated clusters with `blkls`, plus file slack with `-S`.
 3. Carves the extracted data with foremost, PhotoRec and scalpel.
 4. Runs bulk_extractor on the whole image.
@@ -47,7 +79,7 @@ Not exported, but listed in `metadata.tsv` with the reason:
 
 - hashes the evidence image again and compares it with the starting hash (and with `-e`, if given)
 - hashes every output file into `manifest.sha256`
-- lists files carved more than once in `duplicates.txt` (carving modes only)
+- lists files carved more than once in `duplicates.txt`, and stores each of them once (carving modes only; see [Stored once](#stored-once))
 - writes `REPORT.txt`
 - with `-v`, writes `debug/`: a timestamped trace of every command, the machine and tool details, and the time each step took (see [Verbose mode](#verbose-mode--v))
 
@@ -148,6 +180,10 @@ The record is `metadata.tsv`, `istat.txt` and the exported, hash-verified `$MFT`
 ## Usage
 
 ```bash
+# Everything: carve and export every partition and unallocated range, with file slack,
+# export images and debug output
+./carve_all_win.sh -i evidence.raw -o case/exports -A -S -I -v -e <sha256>
+
 # Free space in the largest NTFS volume, including file slack
 ./carve_all_win.sh -i evidence.raw -o out/c_unalloc -e <sha256> -S
 
@@ -172,11 +208,12 @@ Run `mmls <image>` first to find partition starts and unallocated ranges, and `f
 | Option | Meaning |
 |---|---|
 | `-i IMAGE` | Evidence image: raw/dd, or an affuse `.raw` view (required) |
-| `-o OUTDIR` | Output directory. It must be empty or not exist yet. Default: `./carve_<image>_<UTC timestamp>`, or `./export_<image>_<UTC timestamp>` with `-E` |
+| `-o OUTDIR` | Output directory. It must be empty or not exist yet. Default: `./carve_<image>_<UTC timestamp>`, or `./export_<image>_<UTC timestamp>` with `-E`. With `-A`: the folder for `carved/`, `extracted/` and the run folder, which may hold other things |
 | `-e SHA256` | Expected SHA-256 of the image |
-| `-p OFFSET` | Volume and export modes: start sector of the volume. Volume mode accepts only NTFS |
+| `-p OFFSET` | Volume and export modes: start sector of the volume. Volume mode accepts NTFS, FAT and exFAT |
+| `-A` | All mode: carve and export every partition and unallocated range (see [How it works](#how-it-works)) |
 | `-E` | Export mode: export the volume's files instead of carving them |
-| `-I` | Export mode: pack the export into `export.img` with the original times, verify it, and mount it read-only |
+| `-I` | Export mode and `-A`: pack each export into `export.img` with the original times, verify it, and mount it read-only |
 | `-r START:COUNT` | Region mode: sector range to carve |
 | `-X BE_DIR` | Region mode: filter this bulk_extractor output instead of running it again |
 | `-F` | Region mode: carve the range even if it holds no data |
@@ -185,7 +222,7 @@ Run `mmls <image>` first to find partition starts and unallocated ranges, and `f
 | `-S` | Volume mode: also carve file slack |
 | `-B` | Skip bulk_extractor |
 | `-C` | Skip scalpel |
-| `-D` | Delete `00_extracted/` at the end, but only if the run succeeded and the image hash still matches. With `-E -I`: delete `01_allocated/` and `02_deleted/` once `export.img` is verified and the image hash still matches |
+| `-D` | Delete `00_extracted/` at the end, but only if the run succeeded and the image hash still matches. With `-E -I`: delete `01_allocated/` and `02_deleted/` once `export.img` is verified and the image hash still matches. `-A` always does both |
 | `-v` | Verbose: also write `debug/` with a trace of every command, the environment, step timings and the carvers' console output |
 | `-h` / `-V` | Show help or the version |
 
@@ -202,15 +239,16 @@ Run `mmls <image>` first to find partition starts and unallocated ranges, and `f
 
 `carve.log` also gets a `DEBUG` line for each step's duration, and one for any command that fails, with its exit status and line number. `debug/` is not in `manifest.sha256`, because the trace keeps growing until the script exits. The trace stays small in the carving modes. In export mode it grows by a few lines per folder, so expect tens of MB for a full Windows volume.
 
-To send a run to someone for review without the recovered files themselves (the reports, logs, metadata and `debug/` only):
+An `-A` run builds `review_bundle.tar.gz` itself. For single runs, this builds the same bundle (reports, logs, metadata and `debug/`, without the recovered files) from one or more output directories:
 
 ```bash
 cd <parent of the output directories>
 find <outdir> [<outdir> ...] -type f \( -path '*/debug/*' -o -name REPORT.txt -o -name carve.log \
     -o -name 'manifest.sha256*' -o -name duplicates.txt -o -name entropy_map.tsv -o -name audit.txt \
-    -o -name photorec.log -o -name report.xml -o -path '*/05_sigfind/*' -o -path '*/03_filesystem/*' \
-    -o -name files.sha256 -o -name INCOMPLETE -o -name scalpel_custom.conf \) -print0 \
-  | tar --null -T - -czf carve_results.tar.gz
+    -o -name photorec.log -o -path '*/05_sigfind/*' -o -name INCOMPLETE -o -name scalpel_custom.conf \
+    -o -path '*/03_filesystem/metadata.tsv' -o -path '*/03_filesystem/fsstat.txt' \
+    -o -path '*/03_filesystem/*errors*' -o -path '*/03_filesystem/shortened_names.tsv' \) -print0 \
+  | tar --null -T - -czf review_bundle.tar.gz
 ```
 
 The bundle still holds case data: file names, paths, user names and URLs from `metadata.tsv`, `fls.txt` and the timeline. Share it accordingly.
@@ -218,6 +256,33 @@ The bundle still holds case data: file names, paths, user names and URLs from `m
 Exit status: `0` success, `1` error (or, in export mode, an exported file that could not be written or does not match the image data), `2` the image's hash did not match, `130` interrupted.
 
 ## Output
+
+All mode (`-A`), for a disk laid out like a typical Windows 11 install:
+
+```
+OUTDIR/                        may also hold other work; only these are written
+├── carve_all_run_<UTC timestamp>.sha256          SHA-256 of every file below, paths relative to OUTDIR
+├── carve_all_run_<UTC timestamp>.sha256.sha256   its own hash
+├── carve_all_run_<UTC timestamp>/
+│   ├── REPORT.txt             root report: findings, each part of the disk and what was done with it and why, hashes
+│   ├── carve.log              full log of every step
+│   ├── review_bundle.tar.gz   every step's reports, logs, metadata and debug/, without the recovered files
+│   └── debug/                 with -v
+├── carved/                    volumes largest first
+│   ├── 01_unalloc_<start>/    free space of C: (volume mode; runs bulk_extractor)
+│   ├── 02_unalloc_<start>/    free space of the recovery volume
+│   ├── 03_unalloc_<start>/    free space of the EFI partition (FAT32)
+│   ├── 04_region_0/           space before the first partition (region mode)
+│   ├── 05_region_<start>/     Microsoft reserved partition
+│   └── 06_region_<start>/     unallocated space after the last partition
+└── extracted/
+    ├── 01_files_<start>/      EFI partition files (export mode)
+    ├── 02_files_<start>/      C: files
+    ├── 03_files_<start>/      recovery volume files
+    └── 04_files_<start>/      files of each filesystem left in unallocated space, if any
+```
+
+Each step folder is laid out as below for its mode.
 
 Carving modes:
 
@@ -271,7 +336,14 @@ In `metadata.tsv`, `status` is one of:
 - `read-error`: icat reported an error (in `export_errors.tsv`), and the copy holds what could be read
 - `write-error`: the copy could not be written (full disk, or a name the output filesystem refused); details in `export_errors.tsv`
 - `FAILED`: the copy was written but differs from the image data
+- `linked`: another name of a file already exported (an NTFS hard link, the same MFT entry under several names); it is a hard link to that copy, named in the `hardlink_of` column
 - `folder`, or `not exported: <reason>`
+
+### Stored once
+
+Windows keeps many files under several names, such as the same DLL in `Windows\WinSxS` and `Windows\System32` (NTFS hard links: one MFT entry, several names). Export mode reads such a file from the image once, and makes its other names hard links to that copy, as on the original disk. On a typical Windows 11 C: volume that is about 40,000 names and 10 GB not written twice. Every name still has its own row in `metadata.tsv`, and the copy's `user.forensic.other_names` attribute lists them all. `export.img` keeps the hard links.
+
+Files that foremost, PhotoRec and scalpel carve more than once are stored once too: after carving, each file whose SHA-256 matches an earlier one, and whose bytes `cmp` confirms, is replaced by a hard link to it. Every carver's name and `audit.txt` entry stay, and `duplicates.txt` lists the groups. With `-A` this also runs across steps, and links a carved file to an identical exported file where there is one, such as a deleted file found both ways. Exported files are never replaced, since each carries its own times and extended attributes; a carved file linked to one shows that file's times and attributes. Hard links need the whole output on one filesystem; where they cannot be made, the copies are kept.
 
 When two entries have the same path, such as two deleted copies of a file, the second is exported with `~<address>` before its extension.
 
@@ -302,7 +374,7 @@ Debian or Ubuntu. Install with `sudo apt install <package>`.
 
 - **Run as your normal user, not with sudo.** Root cannot read an affuse mount made by a normal user unless it was mounted with `-o allow_root`.
 - **scalpel runs only on x86_64.** The Debian/Ubuntu ARM64 build exits without carving anything, so on ARM the script skips it and says so in the log and report. PhotoRec still finds KeePass databases there.
-- **Make sure there is enough disk space.** Volume mode copies all of the volume's free space into `00_extracted/`, and export mode copies every file on the volume, so `OUTDIR` needs room for them. Export mode warns if there is less free space than the size of the volume. Large exported files with long runs of zeros, such as `$UsnJrnl:$J`, are stored sparse. With `-I`, the image needs about as much space again as the export, until `-D` removes the exported folders; the script checks before building it and keeps the folders only if there is not enough room.
+- **Make sure there is enough disk space.** Volume mode copies all of the volume's free space into `00_extracted/` while it carves (`-D` or `-A` remove it afterwards), and export mode copies every file on the volume, so `OUTDIR` needs room for them. Export mode warns if there is less free space than the size of the volume. Large exported files with long runs of zeros, such as `$UsnJrnl:$J`, are stored sparse. With `-I`, the image needs about as much space again as the export, until `-D` removes the exported folders; the script checks before building it and keeps the folders only if there is not enough room.
 - **Export mode starts one `icat` and one `istat` per file.** In testing that took 15 to 30 ms per file with `-j 4`, depending on the disks: a Windows 11 volume with 246,000 entries took just under two hours. Raise `-j` on machines with more cores.
 - **Long file names are shortened to fit the output filesystem.** NTFS allows 255 characters, which can be more than the 255 bytes Linux allows, and an eCryptfs-encrypted home folder allows only 143 bytes. Such names end in `~L<n>` and are listed in `03_filesystem/shortened_names.tsv`. Put the output on a plain ext4, XFS or btrfs disk to keep them whole where possible.
 - **Alternate data streams are exported as `<file>:<stream>`.** Windows does not allow `:` in file names, so move exports to Windows inside an archive, or as the `-I` image.
