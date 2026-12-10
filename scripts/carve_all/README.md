@@ -65,6 +65,8 @@ With `-A`, `-o` names the folder that gets `carved/`, `extracted/` and the run f
 2. Lists every file and folder, deleted ones included, with `fls`. Writes a bodyfile and builds a UTC timeline from it with `mactime`.
 3. Exports every file with `icat`, using `-j` parallel workers. Allocated files go to `01_allocated/` and deleted files to `02_deleted/`. This includes NTFS alternate data streams (as `<file>:<stream>`) and the NTFS system files (`$MFT`, `$LogFile`, `$Secure:$SDS`, `$Extend/$UsnJrnl:$J` and so on). Only deleted files whose metadata still points at their data are exported. Their clusters may have been reused since, so check the content.
 4. **Verifies each file:** hashes it as it is read from the image and again after it is written, and checks its size against its metadata. The hashes go to `files.sha256`. A file that could not be written, or does not match the image, makes the run exit with status 1.
+   - **WOF-compressed files** (see [WOF-compressed files](#wof-compressed-files)) are decompressed from their `:WofCompressedData` stream, and hashed as they leave the decompressor and again once written.
+   - **Placeholders** are files whose content is not in the volume at all: OneDrive files that were never downloaded, and WIMBoot files. They are exported as the disk holds them, zeros where content is missing, and marked `placeholder`.
 5. **Records the metadata:** runs `istat` on every file and folder. `03_filesystem/metadata.tsv` gets one row each, with the hashes, sizes and every timestamp in UTC at full precision: the four `$STANDARD_INFORMATION` times and the four from the first `$FILE_NAME`. `istat.txt` keeps the complete output, including flags, owner and security IDs and the attribute list.
 6. Gives each copy, and each folder, its original modified and accessed times.
 7. **Attaches the rest of the metadata to each copy and folder** as extended attributes (see below), then makes the copies read-only.
@@ -233,7 +235,7 @@ Run `mmls <image>` first to find partition starts and unallocated ranges, and `f
 | File | Contents |
 |---|---|
 | `trace.log` | Every command the script ran, with its arguments, a microsecond timestamp, and the function and line it came from (bash `set -x`). Export mode's per-file workers are not traced, since that would be millions of lines; their results are in `metadata.tsv`. |
-| `environment.txt` | Command line, script hash, OS, kernel, bash, awk and perl versions, package versions, where each tool was found, CPUs, memory, limits, locale, the filesystems holding the image and the output (with free space and the longest file name allowed), and `mmls` of the image |
+| `environment.txt` | Command line, script hash, OS, kernel, bash, awk, perl and python3 versions, package versions, where each tool was found, CPUs, memory, limits, locale, the filesystems holding the image and the output (with free space and the longest file name allowed), and `mmls` of the image |
 | `timings.tsv` | Seconds spent in each step |
 | `foremost.out`, `photorec.out`, `scalpel.out`, `bulk_extractor.out` | Each tool's console output, which is otherwise discarded |
 
@@ -243,7 +245,7 @@ An `-A` run builds `review_bundle.tar.gz` itself. For single runs, this builds t
 
 ```bash
 cd <parent of the output directories>
-find <outdir> [<outdir> ...] -type f \( -path '*/debug/*' -o -name REPORT.txt -o -name carve.log \
+find <outdir> [<outdir> ...] \( -path '*/01_allocated' -o -path '*/02_deleted' \) -prune -o -type f \( -path '*/debug/*' -o -name REPORT.txt -o -name carve.log \
     -o -name 'manifest.sha256*' -o -name duplicates.txt -o -name entropy_map.tsv -o -name audit.txt \
     -o -name photorec.log -o -path '*/05_sigfind/*' -o -name INCOMPLETE -o -name scalpel_custom.conf \
     -o -path '*/03_filesystem/metadata.tsv' -o -path '*/03_filesystem/fsstat.txt' \
@@ -337,7 +339,17 @@ In `metadata.tsv`, `status` is one of:
 - `write-error`: the copy could not be written (full disk, or a name the output filesystem refused); details in `export_errors.tsv`
 - `FAILED`: the copy was written but differs from the image data
 - `linked`: another name of a file already exported (an NTFS hard link, the same MFT entry under several names); it is a hard link to that copy, named in the `hardlink_of` column
+- `decompressed`: a WOF-compressed file, decompressed from its `:WofCompressedData` stream; `sha256_image` is the hash of the decompressed data as it left the decompressor, and the copy matches it
+- `decompress-error`: a WOF-compressed file whose stream could not all be read or decompressed, usually a deleted file whose clusters were reused; the parts that could not are zeros, details in `export_errors.tsv`
+- `not-decompressed`: a WOF-compressed file exported without `python3`; the copy holds zeros, and the data is in the `:WofCompressedData` file next to it
+- `placeholder`: the file's content is not in this volume (a OneDrive file that was never downloaded, a WIMBoot file, or a WOF-compressed file whose `:WofCompressedData` stream is gone); the copy holds zeros where content is missing, and `export_errors.tsv` says which kind it is
 - `folder`, or `not exported: <reason>`
+
+### WOF-compressed files
+
+Windows can compress files with the Windows Overlay Filter (WOF): CompactOS, `compact /exe`, and Microsoft Store and Edge installs. Such a file's own data stream is empty and sparse; its data is in an alternate data stream, `:WofCompressedData`, compressed in chunks with XPRESS (4, 8 or 16 KiB chunks) or LZX (32 KiB), as its reparse point states. sleuthkit does not decompress it, so `icat` gives zeros of the file's size. On one Windows 11 test disk that was over 6,000 files and 5 GB, many of them in the user's AppData.
+
+Export mode finds these files (a file with a `:WofCompressedData` stream), reads the algorithm from the reparse point, and decompresses the stream with a decoder built into the script, run with `python3`. Each chunk is decompressed on its own; one that cannot be (for a deleted file, its clusters were often reused) becomes zeros, and the file is marked `decompress-error`. The `:WofCompressedData` stream is also exported next to the file, as found on disk. The decoder was checked against wimlib's output for every algorithm, and against the Authenticode signatures and PE checksums of the decompressed Windows binaries.
 
 ### Stored once
 
@@ -366,7 +378,7 @@ In region mode, if the region holds no data but bulk_extractor (or the `-X` filt
 Debian or Ubuntu. Install with `sudo apt install <package>`.
 
 - Carving modes: `sleuthkit`, `foremost`, `testdisk` (for PhotoRec), `coreutils`. Optional: `scalpel`, `bulk-extractor`, `ent` (for the entropy map).
-- Export mode: `sleuthkit` (which brings `perl`, used for extended attributes) and `coreutils`. Optional: `util-linux` (for `fallocate`, to store large zero-filled files sparse).
+- Export mode: `sleuthkit` (which brings `perl`, used for extended attributes) and `coreutils`. Optional: `python3` (to decompress WOF-compressed files; installed on every Debian and Ubuntu system) and `util-linux` (for `fallocate`, to store large zero-filled files sparse).
 - Export image (`-I`): also `e2fsprogs`, installed on every Debian and Ubuntu system, and `udisks2` to mount the image, which desktop installs include.
 - To view extended attributes: `attr` (for `getfattr`).
 

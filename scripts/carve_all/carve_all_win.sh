@@ -151,13 +151,14 @@
 #   sleuthkit, foremost, testdisk (photorec), coreutils
 #   Export mode needs only sleuthkit and coreutils; -I adds e2fsprogs and
 #   perl, and udisksctl (udisks2) to mount the image.
-#   Optional: scalpel, bulk-extractor, ent (entropy map)
+#   Optional: scalpel, bulk-extractor, ent (entropy map); python3 (export
+#   mode: decompresses WOF-compressed files, which sleuthkit reads as zeros)
 #   scalpel runs only on x86_64: the Debian/Ubuntu ARM64 build exits without
 #   carving anything, even with its stock configuration.
 
 set -euo pipefail
 
-readonly VERSION="1.2.0"
+readonly VERSION="1.3.0"
 readonly CHUNK="${CHUNK_BYTES:-$((256 * 1024 * 1024))}"   # entropy map chunk size in bytes
 readonly PHOTOREC_UNIT=512                                 # PhotoRec's f<N> names count 512-byte units
 readonly EXPORT_CHUNK=200                                  # export mode: worklist entries per worker job
@@ -173,7 +174,7 @@ SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 # steps do not hash the 64 GiB image again. Not for use by hand.
 PARENT_SHA="${CARVE_ALL_PARENT_SHA:-}"
 ARGS=()            # the command line, for debug/environment.txt
-HAVE_ENT=0 HAVE_SIGFIND=0 HAVE_MACTIME=0
+HAVE_ENT=0 HAVE_SIGFIND=0 HAVE_MACTIME=0 HAVE_PY=0
 NODATA=""         # set when a region holds no data, for the log and report
 ARCH="$(uname -m)"
 SCALPEL_NOTE=""    # why scalpel did not run, for the log and report
@@ -213,7 +214,7 @@ vnum() {   # the first version number in a tool's output, e.g. 4.12.1
 
 tool_versions() {   # the versions of the tools this run can use, for the reports
   V_TSK="$(vnum mmls -V)" V_CORE="$(vnum sha256sum --version)"
-  V_FM="" V_PR="" V_SC="" V_BE="" V_PERL="" V_E2FS="" V_UTIL="" V_DIFF=""
+  V_FM="" V_PR="" V_SC="" V_BE="" V_PERL="" V_E2FS="" V_UTIL="" V_DIFF="" V_PY=""
   if have foremost; then V_FM="$(vnum foremost -V)"; fi
   if have photorec; then V_PR="$(vnum photorec /version)"; fi
   if have scalpel; then V_SC="$(vnum scalpel -V)"; fi
@@ -222,6 +223,7 @@ tool_versions() {   # the versions of the tools this run can use, for the report
   if have mke2fs; then V_E2FS="$(vnum mke2fs -V)"; fi
   if have fallocate; then V_UTIL="$(vnum fallocate --version)"; fi
   if have cmp; then V_DIFF="$(vnum cmp --version)"; fi
+  if have python3; then V_PY="$(vnum python3 --version)"; fi
 }
 
 debug() {   # with -v, a DEBUG line in the log
@@ -351,6 +353,7 @@ check_requirements() {
 
   if [[ "$MODE" == "export" ]]; then
     if have mactime; then HAVE_MACTIME=1; else SKIPPED+=("mactime (timeline)"); fi
+    if have python3; then HAVE_PY=1; else SKIPPED+=("python3 (decompressing WOF-compressed files)"); fi
     if (( DO_IMAGE )) && ! have udisksctl; then SKIPPED+=("udisksctl (mounting the image)"); fi
     return 0
   fi
@@ -468,12 +471,13 @@ write_environment() {   # -v: the machine, tools and filesystems, for troublesho
     env_section "awk" readlink -f "$(command -v awk)"
     env_section "awk version" bash -c 'awk -W version 2>&1 | head -1'
     env_section "perl" perl -e 'print "$^V\n"'
+    env_section "python3" python3 --version
     # shellcheck disable=SC2016   # dpkg-query's own format fields
     env_section "packages" dpkg-query -W -f '${Package} ${Version}\n' sleuthkit foremost testdisk scalpel \
-      bulk-extractor ent e2fsprogs udisks2 coreutils util-linux gawk mawk perl
+      bulk-extractor ent e2fsprogs udisks2 coreutils util-linux gawk mawk perl python3
     printf '\n== tools\n'
     for t in mmls fsstat fls icat istat ifind blkls blkcalc sigfind mactime foremost photorec scalpel \
-             bulk_extractor ent mke2fs debugfs e2fsck udisksctl fallocate getfattr; do
+             bulk_extractor ent mke2fs debugfs e2fsck udisksctl fallocate getfattr python3; do
       printf '%-15s %s\n' "$t" "$(command -v "$t" || echo 'not installed')"
     done
     env_section "foremost.conf" ls -l /etc/foremost.conf /usr/local/etc/foremost.conf
@@ -669,7 +673,8 @@ export_files() {
   TIMELINE_NOTE="not built (mactime not installed)"
   if (( HAVE_MACTIME )); then
     info "Building the timeline with mactime."
-    if TZ=UTC mactime -b "$BODYFILE" -d -y > "$FSDIR/timeline.csv"; then
+    # Newer perls warn about old syntax in sleuthkit's mactime; the warning is harmless.
+    if TZ=UTC mactime -b "$BODYFILE" -d -y > "$FSDIR/timeline.csv" 2> >(grep -v '^Old package separator' >&2 || true); then
       TIMELINE_NOTE="03_filesystem/timeline.csv (UTC)"
     else
       warn "mactime exited non-zero; timeline.csv may be incomplete."
@@ -687,7 +692,7 @@ export_files() {
   if [[ ! "$NAME_MAX" =~ ^[0-9]+$ ]] || (( NAME_MAX < 64 )); then NAME_MAX=255; fi
   printf 'fs_path\texport_path\n' > "$SHORTENED"
   : > "$EXPORT_WORK/links.tsv"
-  build_worklist < "$FSDIR/fls.txt" > "$EXPORT_WORK/worklist.tsv"
+  build_worklist "$FSDIR/fls.txt" > "$EXPORT_WORK/worklist.tsv"
   N_SHORT=$(( $(wc -l < "$SHORTENED") - 1 ))
   if (( N_SHORT )); then
     warn "$N_SHORT names are longer than the $NAME_MAX bytes the output filesystem allows; they are exported shortened, as listed in $SHORTENED."
@@ -707,16 +712,34 @@ export_files() {
   apply_folder_times
   rm -rf -- "$EXPORT_WORK"
   info "Exported $ALLOC_COUNT allocated and $DEL_COUNT deleted files: $N_VERIFIED verified, $N_SIZE size mismatches, $N_READERR read errors, $N_WRITEERR write errors, $N_FAILED failed."
+  if (( N_DECOMP + N_DECERR + N_NODECOMP )); then
+    info "WOF-compressed files: $N_DECOMP decompressed, $N_DECERR with errors, $N_NODECOMP not decompressed."
+  fi
+  if (( N_DECERR )); then warn "$N_DECERR WOF-compressed files could not be fully decompressed; the missing parts are zeros. See export_errors.tsv."; fi
+  if (( N_NODECOMP )); then warn "python3 is not installed: $N_NODECOMP WOF-compressed files hold zeros. Their data is in the :WofCompressedData file next to each."; fi
+  if (( N_PLACEHOLDER )); then warn "$N_PLACEHOLDER file(s) are placeholders whose content is not in this volume (cloud or WIMBoot files); see export_errors.tsv."; fi
   if (( N_WRITEERR )); then warn "$N_WRITEERR files could not be written to the output folder; see the write-error rows in metadata.tsv and export_errors.tsv."; fi
   if (( N_FAILED )); then warn "$N_FAILED exported files do not match the image data; see the FAILED rows in metadata.tsv."; fi
 }
 
-build_worklist() {   # fls -r -p lines on stdin; prints kind, state, address, filesystem path, destination
+build_worklist() {   # fls -r -p output file $1; prints kind, state, address, filesystem path, destination, WOF stream
   # Bytes, not characters (LC_ALL=C): NAME_MAX counts bytes, and an NTFS name of
   # 255 UTF-16 units can take up to 765 bytes as UTF-8. Names longer than the
   # output filesystem allows are shortened and listed in $SHORTENED.
+  # The file is read twice: first for the WofCompressedData streams, as fls
+  # lists a file's streams after the file itself.
   LC_ALL=C awk -F'\t' -v OFS='\t' -v max="$NAME_MAX" -v shortlog="$SHORTENED" -v linklog="$EXPORT_WORK/links.tsv" '
     BEGIN { CONT = "[\200-\277]$"; LEAD = "[\300-\377]$"; nshort = 0 }
+    # A file Windows compressed with WOF (Windows Overlay Filter) keeps its data
+    # in this stream, and its own data stream is empty: remember the stream of
+    # each MFT entry, so the file is exported decompressed from it.
+    FNR == NR {
+      if ($2 ~ /:WofCompressedData$/) {
+        n = split($1, h, " "); a = h[n]; sub(/:$/, "", a)
+        if (a !~ /\(realloc\)$/) { e = a; sub(/-.*/, "", e); wof[(h[2] == "*") ? "deleted" : "allocated", e] = a }
+      }
+      next
+    }
     function fit(name, tag,   ext, base, room) {   # name with ~tag before its extension, cut to max bytes
       ext = ""; base = name
       if (match(name, /.\.[^.]+$/) && RLENGTH - 1 <= 16) { ext = substr(name, RSTART + 1); base = substr(name, 1, RSTART) }
@@ -753,6 +776,8 @@ build_worklist() {   # fls -r -p lines on stdin; prints kind, state, address, fi
       addr = h[n]; sub(/:$/, "", addr)
       state = (h[2] == "*") ? "deleted" : "allocated"
       mtype = substr(h[1], 3, 1)
+      e = addr; sub(/-.*/, "", e)
+      w = ((state, e) in wof && wof[state, e] != addr) ? wof[state, e] : ""
       if (sub(/\(realloc\)$/, "", addr)) { print "reused", state, addr, path, ""; next }
       if (path == "$BadClus:$Bad")      { print "sparse", state, addr, path, ""; next }
       # $OrphanFiles is a virtual folder (type V) that holds only deleted files.
@@ -773,10 +798,10 @@ build_worklist() {   # fls -r -p lines on stdin; prints kind, state, address, fi
       seen[dest] = 1
       # Another name of an MFT entry already listed (an NTFS hard link): the data
       # is read once, and this name becomes a hard link to that copy.
-      if ((state, addr) in first) { print "link", state, addr, path, dest, first[state, addr] >> linklog; next }
+      if ((state, addr) in first) { print "link", state, addr, path, dest, first[state, addr], w >> linklog; next }
       first[state, addr] = dest
-      print "file", state, addr, path, dest
-    }'
+      print "file", state, addr, path, dest, w
+    }' "$1" "$1"
 }
 
 # Turns istat output into "size|si_b|si_m|si_c|si_a|fn_b|fn_m|fn_c|fn_a|flags|secid":
@@ -918,6 +943,384 @@ print "$files $dirs $failed $zones\n";
 EOF
 readonly XATTR_PL
 
+read -r -d '' WOF_PY <<'EOF' || true
+# Decompresses a WOF (Windows Overlay Filter) compressed file: the content of
+# its :WofCompressedData stream on stdin, the file's data on stdout.
+# Arguments: algorithm (xpress4k, xpress8k, xpress16k, lzx, or auto) and the
+# file's size in bytes. Chunks that cannot be decompressed are written as
+# zeros; the exit status is then 3, with the reason on stderr.
+import sys
+
+CHUNK = {"xpress4k": 4096, "xpress8k": 8192, "xpress16k": 16384, "lzx": 32768}
+
+
+class Bad(Exception):
+    pass
+
+
+def huff_table(lens, nsyms):
+    """Canonical Huffman decode table, codes read MSB first: entry = sym << 5 | len, -1 = no code."""
+    maxlen = max(lens[:nsyms]) if nsyms else 0
+    if maxlen == 0:
+        return None, 0
+    size = 1 << maxlen
+    table = [-1] * size
+    pos = 0
+    for ln in range(1, maxlen + 1):
+        n = 1 << (maxlen - ln)
+        for sym in range(nsyms):
+            if lens[sym] == ln:
+                if pos + n > size:
+                    raise Bad("over-subscribed Huffman code")
+                table[pos:pos + n] = [sym << 5 | ln] * n
+                pos += n
+    return table, maxlen
+
+
+def copy_match(out, olen, off, mlen):
+    start = olen - off
+    if off >= mlen:
+        out += out[start:start + mlen]
+    else:
+        seg = bytes(out[start:])
+        out += (seg * (mlen // off + 1))[:mlen]
+
+
+def xpress(src, ulen):
+    """MS-XCA LZ77+Huffman ("XPRESS Huffman"), one chunk of at most 64 KiB."""
+    n = len(src)
+    if n < 260:
+        raise Bad("chunk shorter than its Huffman table")
+    lens = bytearray(512)
+    for i in range(256):
+        b = src[i]
+        lens[2 * i] = b & 15
+        lens[2 * i + 1] = b >> 4
+    table, maxlen = huff_table(lens, 512)
+    if table is None:
+        raise Bad("empty Huffman code")
+    shift = 32 - maxlen
+    s = bytes(src) + bytes(8)
+    out = bytearray()
+    olen = 0
+    nb = (s[256] | s[257] << 8) << 16 | s[258] | s[259] << 8
+    pos = 260
+    extra = 16
+    while olen < ulen:
+        e = table[nb >> shift]
+        if e < 0:
+            raise Bad("invalid Huffman code")
+        ln = e & 31
+        sym = e >> 5
+        nb = (nb << ln) & 0xFFFFFFFF
+        extra -= ln
+        if extra < 0:
+            nb |= (s[pos] | s[pos + 1] << 8) << -extra
+            extra += 16
+            pos += 2
+        if sym < 256:
+            out.append(sym)
+            olen += 1
+            continue
+        sym -= 256
+        mlen = sym & 15
+        obits = sym >> 4
+        if mlen == 15:
+            mlen = s[pos]
+            pos += 1
+            if mlen == 255:
+                mlen = s[pos] | s[pos + 1] << 8
+                pos += 2
+                if mlen < 15:
+                    raise Bad("invalid match length")
+                mlen -= 15
+            mlen += 15
+        mlen += 3
+        off = (nb >> (32 - obits) if obits else 0) + (1 << obits)
+        nb = (nb << obits) & 0xFFFFFFFF
+        extra -= obits
+        if extra < 0:
+            nb |= (s[pos] | s[pos + 1] << 8) << -extra
+            extra += 16
+            pos += 2
+        if off > olen:
+            raise Bad("match before the start of the chunk")
+        if olen + mlen > ulen:
+            raise Bad("match past the end of the chunk")
+        copy_match(out, olen, off, mlen)
+        olen += mlen
+        if pos > n + 4:
+            raise Bad("ran past the end of the chunk")
+    if pos > n + 4:
+        raise Bad("ran past the end of the chunk")
+    return out
+
+
+# LZX as WIM and WOF use it (wimlib's lzx_decompress.c): 32 KiB window, each
+# chunk on its own, E8 call translation with a 12000000-byte file size.
+LZX_SLOTS = 30
+LZX_MAIN = 256 + LZX_SLOTS * 8
+LZX_LEN = 249
+LZX_EXTRA = [0, 0, 0, 0] + [min((s - 2) >> 1, 17) for s in range(4, 50)]
+LZX_BASE = []
+_b = 0
+for _s in range(50):
+    LZX_BASE.append(_b)
+    _b += 1 << LZX_EXTRA[_s]
+
+
+class Bits:
+    """wimlib's input_bitstream: 16-bit little-endian words, read MSB first, filled one word at a time."""
+
+    def __init__(self, data):
+        self.d = data
+        self.p = 0
+        self.buf = 0
+        self.left = 0
+
+    def ensure(self, n):
+        while self.left < n:
+            d, p = self.d, self.p
+            if p + 1 < len(d):
+                self.buf = (self.buf << 16) | d[p] | d[p + 1] << 8
+                self.p = p + 2
+                self.left += 16
+            else:   # past the end: zeros, as wimlib does
+                self.buf <<= 32 - self.left
+                self.left = 32
+                self.p = len(d) + 2
+
+    def read(self, n):
+        if n == 0:
+            return 0
+        self.ensure(n)
+        self.left -= n
+        v = self.buf >> self.left
+        self.buf &= (1 << self.left) - 1
+        return v
+
+    def sym(self, tab, ensure):
+        table, maxlen = tab
+        if table is None:
+            raise Bad("symbol from an empty Huffman code")
+        self.ensure(ensure)
+        if self.left >= maxlen:
+            idx = self.buf >> (self.left - maxlen)
+        else:
+            idx = self.buf << (maxlen - self.left)
+        e = table[idx]
+        if e < 0:
+            raise Bad("invalid Huffman code")
+        ln = e & 31
+        if ln > self.left:
+            raise Bad("ran past the end of the chunk")
+        self.left -= ln
+        self.buf &= (1 << self.left) - 1
+        return e >> 5
+
+    def align(self):   # wimlib: bitstream_ensure_bits(is, 1); bitstream_align(is)
+        self.ensure(1)
+        self.buf = 0
+        self.left = 0
+
+    def raw(self, n):
+        d, p = self.d, self.p
+        if p + n > len(d):
+            raise Bad("ran past the end of the chunk")
+        self.p = p + n
+        return d[p:p + n]
+
+
+def lzx_lens(bits, lens, start, end):
+    pre = [bits.read(4) for _ in range(20)]
+    tab = huff_table(pre, 20)
+    i = start
+    while i < end:
+        presym = bits.sym(tab, 15)
+        if presym < 17:
+            lens[i] = (lens[i] - presym) % 17
+            i += 1
+            continue
+        if presym == 17:
+            run, ln = 4 + bits.read(4), 0
+        elif presym == 18:
+            run, ln = 20 + bits.read(5), 0
+        elif presym == 19:
+            run = 4 + bits.read(1)
+            ln = (lens[i] - bits.sym(tab, 15)) % 17
+        else:
+            raise Bad("invalid pretree symbol")
+        for _ in range(min(run, end - i)):
+            lens[i] = ln
+            i += 1
+
+
+def lzx(src, ulen):
+    bits = Bits(bytes(src))
+    main_lens = [0] * LZX_MAIN
+    len_lens = [0] * LZX_LEN
+    recent = [1, 1, 1]
+    out = bytearray()
+    olen = 0
+    while olen < ulen:
+        btype = bits.read(3)
+        bsize = 32768 if bits.read(1) else bits.read(16)
+        if bsize == 0 or bsize > ulen - olen:
+            raise Bad("invalid block size")
+        if btype == 3:   # uncompressed
+            bits.align()
+            r = bits.raw(12)
+            recent = [int.from_bytes(r[k:k + 4], "little") for k in (0, 4, 8)]
+            if 0 in recent:
+                raise Bad("invalid recent offset")
+            out += bits.raw(bsize)
+            olen += bsize
+            if bsize & 1:
+                bits.p += 1
+            continue
+        if btype not in (1, 2):
+            raise Bad("invalid block type")
+        aligned = None
+        if btype == 2:
+            aligned = huff_table([bits.read(3) for _ in range(8)], 8)
+        lzx_lens(bits, main_lens, 0, 256)
+        lzx_lens(bits, main_lens, 256, LZX_MAIN)
+        lzx_lens(bits, len_lens, 0, LZX_LEN)
+        main = huff_table(main_lens, LZX_MAIN)
+        lent = huff_table(len_lens, LZX_LEN)
+        end = olen + bsize
+        while olen < end:
+            sym = bits.sym(main, 16)
+            if sym < 256:
+                out.append(sym)
+                olen += 1
+                continue
+            sym -= 256
+            mlen = sym & 7
+            slot = sym >> 3
+            if mlen == 7:
+                mlen += bits.sym(lent, 16)
+            mlen += 2
+            if slot < 3:
+                off = recent[slot]
+                recent[slot] = recent[0]
+                recent[0] = off
+            else:
+                nx = LZX_EXTRA[slot]
+                off = LZX_BASE[slot]
+                if aligned is not None and nx >= 3:
+                    off += bits.read(nx - 3) << 3
+                    off += bits.sym(aligned, 7)
+                else:
+                    off += bits.read(nx)
+                off -= 2
+                recent[2] = recent[1]
+                recent[1] = recent[0]
+                recent[0] = off
+            if off > olen:
+                raise Bad("match before the start of the chunk")
+            if mlen > end - olen:
+                raise Bad("match past the end of the block")
+            copy_match(out, olen, off, mlen)
+            olen += mlen
+    # Undo the E8 (x86 CALL) translation.
+    i, last = 0, ulen - 10
+    while i < last:
+        i = out.find(0xE8, i, last)
+        if i < 0:
+            break
+        a = int.from_bytes(out[i + 1:i + 5], "little", signed=True)
+        if 0 <= a < 12000000:
+            out[i + 1:i + 5] = ((a - i) & 0xFFFFFFFF).to_bytes(4, "little")
+        elif a < 0 and a >= -i:
+            out[i + 1:i + 5] = ((a + 12000000) & 0xFFFFFFFF).to_bytes(4, "little")
+        i += 5
+    return out
+
+
+def chunks(data, size, cs):
+    """(start, end) of each chunk in the stream, after its chunk offset table."""
+    n = (size + cs - 1) // cs
+    esz = 8 if size > 0xFFFFFFFF else 4
+    tbl = (n - 1) * esz if n else 0
+    if len(data) < tbl:
+        raise Bad("stream shorter than its chunk table")
+    offs = [0]
+    for i in range(n - 1):
+        offs.append(int.from_bytes(data[i * esz:(i + 1) * esz], "little"))
+    offs.append(len(data) - tbl)
+    return [(tbl + offs[i], tbl + offs[i + 1]) for i in range(n)]
+
+
+def chunk(data, a, b, ulen, algo):
+    if b < a or b > len(data):
+        raise Bad("chunk table entry out of range")
+    c = data[a:b]
+    if len(c) == ulen:   # stored uncompressed
+        return c
+    if len(c) > ulen:
+        raise Bad("chunk larger than its data")
+    d = lzx(c, ulen) if algo == "lzx" else xpress(c, ulen)
+    if len(d) != ulen:
+        raise Bad("wrong decompressed size")
+    return d
+
+
+def guess(data, size):
+    """The algorithm whose chunk table is consistent and first chunk decompresses."""
+    for algo in ("xpress4k", "xpress8k", "xpress16k", "lzx"):
+        cs = CHUNK[algo]
+        try:
+            ch = chunks(data, size, cs)
+            if any(b < a for a, b in ch):
+                continue
+            if ch:
+                chunk(data, ch[0][0], ch[0][1], min(cs, size), algo)
+            return algo
+        except Bad:
+            continue
+    return None
+
+
+def main():
+    algo, size = sys.argv[1], int(sys.argv[2])
+    data = sys.stdin.buffer.read()
+    out = sys.stdout.buffer
+    if algo == "auto":
+        algo = guess(data, size)
+        if algo is None:
+            out.write(bytes(size))
+            sys.stderr.write("no WOF algorithm fits the stream; written as zeros\n")
+            return 3
+    cs = CHUNK[algo]
+    try:
+        ch = chunks(data, size, cs)
+    except Bad as e:
+        out.write(bytes(size))
+        sys.stderr.write("%s (%s); written as zeros\n" % (e, algo))
+        return 3
+    bad, first = 0, ""
+    for i, (a, b) in enumerate(ch):
+        ulen = min(cs, size - i * cs)
+        try:
+            d = chunk(data, a, b, ulen, algo)
+        except (Bad, IndexError) as e:
+            bad += 1
+            if not first:
+                first = "chunk %d: %s" % (i, e)
+            d = bytes(ulen)
+        out.write(d)
+    if bad:
+        sys.stderr.write("%d of %d chunks could not be decompressed (%s), written as zeros; first %s\n"
+                         % (bad, len(ch), algo, first))
+        return 3
+    return 0
+
+
+sys.exit(main())
+EOF
+readonly WOF_PY
+
 apply_xattrs() {   # before the copies are made read-only: user.* attributes need write access
   local errs="$FSDIR/xattr_errors.tsv" result
   XATTR_NOTE="not set"
@@ -942,14 +1345,43 @@ apply_xattrs() {   # before the copies are made read-only: user.* attributes nee
   if [[ ! -s "$errs" ]]; then rm -f -- "$errs"; fi
 }
 
+reparse_point() {   # the first 24 bytes of MFT entry $1's $REPARSE_POINT attribute, as hex
+  icat -b "$SECTOR" -o "$OFFSET" "$IMAGE" "$1-192" 2>/dev/null | od -An -tx1 -N24 -v | tr -d ' \n'
+}
+
+wof_algorithm() {   # the WOF compression of MFT entry $1, from its reparse point; "auto" if unreadable
+  local rp
+  rp=$(reparse_point "$1")
+  # Tag 0x80000017 (WOF), provider 2 (a compressed file), then the algorithm.
+  if [[ "${rp:0:8}" == 17000080 && "${rp:24:8}" == 02000000 ]]; then
+    case "${rp:40:8}" in
+      00000000) echo xpress4k; return ;;
+      01000000) echo lzx; return ;;
+      02000000) echo xpress8k; return ;;
+      03000000) echo xpress16k; return ;;
+    esac
+  fi
+  echo auto
+}
+
+placeholder_kind() {   # for a sparse reparse point file without a WOF stream: why its content is not in the volume, if it is not
+  local rp
+  rp=$(reparse_point "$1")
+  case "$rp" in
+    1a?00090*) echo "a cloud file (OneDrive or another sync client) whose content was not downloaded" ;;
+    17000080????????????????01000000*) echo "a WIMBoot file whose content is in an external WIM file" ;;
+    17000080????????????????02000000*) echo "a WOF-compressed file whose WofCompressedData stream is missing" ;;
+  esac
+}
+
 export_chunk() {   # exports the entries of worklist chunk $1; runs in its own bash under xargs
   set -uo pipefail
-  local chunk="$1" kind state addr fspath dest f st out tid rc_i rc_t rc_s
+  local chunk="$1" kind state addr fspath dest wof f st out tid rc_i rc_d rc_t rc_s algo why
   local status src dst wsize esize times si_b si_m si_c si_a fn_b fn_m fn_c fn_a flags secid
-  local rows="$chunk.rows" ist="$chunk.istat" err="$chunk.err" e1="$chunk.e1"
+  local rows="$chunk.rows" ist="$chunk.istat" err="$chunk.err" e1="$chunk.e1" e2="$chunk.e2"
   : > "$rows"; : > "$ist"; : > "$err"
-  while IFS=$'\t' read -r kind state addr fspath dest; do
-    status="" src="" dst="" wsize="" esize="" times=""
+  while IFS=$'\t' read -r kind state addr fspath dest wof; do
+    status="" src="" dst="" wsize="" esize="" times="" rc_d=0 why=""
     si_b="" si_m="" si_c="" si_a="" fn_b="" fn_m="" fn_c="" fn_a="" flags="" secid=""
     if [[ "$kind" == "file" || "$kind" == "dir" ]]; then
       st=$(TZ=UTC istat -b "$SECTOR" -o "$OFFSET" "$IMAGE" "$addr" 2>&1)
@@ -966,10 +1398,23 @@ export_chunk() {   # exports the entries of worklist chunk $1; runs in its own b
         f="$OUTBASE/$dest"
         [[ -d "${f%/*}" ]] || mkdir -p -- "${f%/*}" 2>> "$err"
         # Hash the data as it leaves the image, then hash the written copy.
-        out=$(icat -b "$SECTOR" -o "$OFFSET" "$IMAGE" "$addr" 2> "$e1" | tee -- "$f" 2>> "$err" | sha256sum
-              echo "${PIPESTATUS[*]}")
-        src="${out%% *}"
-        read -r rc_i rc_t rc_s <<< "${out##*$'\n'}"
+        if [[ -n "$wof" ]] && (( HAVE_PY )); then
+          # WOF-compressed: the data is decompressed from the WofCompressedData
+          # stream and hashed as it leaves the decompressor.
+          algo=$(wof_algorithm "${addr%%-*}")
+          out=$(icat -b "$SECTOR" -o "$OFFSET" "$IMAGE" "$wof" 2> "$e1" | python3 -I -c "$WOF_PY" "$algo" "$esize" 2> "$e2" \
+                | tee -- "$f" 2>> "$err" | sha256sum
+                echo "${PIPESTATUS[*]}")
+          src="${out%% *}"
+          read -r rc_i rc_d rc_t rc_s <<< "${out##*$'\n'}"
+          if [[ -s "$e2" ]]; then printf '%s\t%s\t%s\n' "$addr" "$fspath" "WOF $algo: $(tr '\n' ' ' < "$e2")" >> "$err"; fi
+        else
+          out=$(icat -b "$SECTOR" -o "$OFFSET" "$IMAGE" "$addr" 2> "$e1" | tee -- "$f" 2>> "$err" | sha256sum
+                echo "${PIPESTATUS[*]}")
+          src="${out%% *}"
+          read -r rc_i rc_t rc_s <<< "${out##*$'\n'}"
+          if [[ -z "$wof" && "$flags" == *Reparse\ Point* && "$flags" == *Sparse* ]]; then why=$(placeholder_kind "${addr%%-*}"); fi
+        fi
         if [[ -s "$e1" ]]; then printf '%s\t%s\t%s\n' "$addr" "$fspath" "$(tr '\n' ' ' < "$e1")" >> "$err"; fi
         if [[ -f "$f" ]]; then
           wsize=$(stat -c %s -- "$f")
@@ -979,8 +1424,14 @@ export_chunk() {   # exports the entries of worklist chunk $1; runs in its own b
         fi
         if (( rc_t )) || [[ -z "$dst" ]]; then status="write-error"
         elif (( rc_s )) || [[ "$src" != "$dst" ]]; then status="FAILED"
+        elif [[ -n "$wof" ]] && (( ! HAVE_PY )); then status="not-decompressed"
+        elif [[ -n "$wof" ]] && (( rc_i || rc_d )); then status="decompress-error"
         elif (( rc_i )); then status="read-error"
         elif [[ "$esize" != "$wsize" ]]; then status="size-mismatch"
+        elif [[ -n "$wof" ]]; then status="decompressed"
+        elif [[ -n "$why" ]]; then
+          status="placeholder"
+          printf '%s\t%s\t%s\n' "$addr" "$fspath" "placeholder: $why; the copy holds zeros where the content is missing" >> "$err"
         else status="verified"
         fi
         times="none"
@@ -998,8 +1449,12 @@ export_chunk() {   # exports the entries of worklist chunk $1; runs in its own b
       "$status" "$dest" "$addr" "$state" "$kind" "$esize" "$wsize" "$src" "$dst" "$times" \
       "$si_b" "$si_m" "$si_c" "$si_a" "$fn_b" "$fn_m" "$fn_c" "$fn_a" "$fspath" "$flags" "$secid" >> "$rows"
   done < "$chunk"
-  rm -f -- "$e1"
-  printf '%s INFO  exported %s of %s\n' "$(date -u +%T)" "${chunk##*.}" "$EXPORT_CHUNKS"
+  rm -f -- "$e1" "$e2"
+  # Chunks are handed out in order, so every twentieth one is about 5% more done.
+  if (( 10#${chunk##*.} % EXPORT_STEP == 0 || 10#${chunk##*.} == 10#$EXPORT_CHUNKS )); then
+    printf '%s INFO  exported chunk %s of %s (about %d%%)\n' "$(date -u +%T)" "${chunk##*.}" "$EXPORT_CHUNKS" \
+      $(( (10#${chunk##*.} + 1) * 100 / (10#$EXPORT_CHUNKS + 1) ))
+  fi
 }
 
 run_export_workers() {
@@ -1007,11 +1462,12 @@ run_export_workers() {
   entries=$(wc -l < "$EXPORT_WORK/worklist.tsv")
   ( cd "$EXPORT_WORK" && split -l "$EXPORT_CHUNK" -d -a 6 worklist.tsv chunk. )
   EXPORT_CHUNKS=$(printf '%06d' $(( (entries + EXPORT_CHUNK - 1) / EXPORT_CHUNK - 1 )))
+  EXPORT_STEP=$(( (10#$EXPORT_CHUNKS + 20) / 20 ))
   info "Exporting $entries entries with icat and istat, $THREADS workers, chunks 000000-$EXPORT_CHUNKS."
   DIG_HOLES=0
   if have fallocate; then DIG_HOLES=1; fi
-  export IMAGE SECTOR OFFSET OUTBASE ISTAT_AWK DIG_HOLES HOLE_MIN EXPORT_CHUNKS
-  export -f export_chunk
+  export IMAGE SECTOR OFFSET OUTBASE ISTAT_AWK DIG_HOLES HOLE_MIN EXPORT_CHUNKS EXPORT_STEP WOF_PY HAVE_PY
+  export -f export_chunk reparse_point wof_algorithm placeholder_kind
   # shellcheck disable=SC2016   # $1 is expanded by the worker's bash
   find "$EXPORT_WORK" -name 'chunk.??????' -print0 | sort -z \
     | xargs -0 -r -n 1 -P "$THREADS" bash -c 'export_chunk "$1"' _ \
@@ -1019,29 +1475,31 @@ run_export_workers() {
 }
 
 link_hardlinks() {   # the other names of files already exported: hard links to that copy, as on the volume
-  local links="$EXPORT_WORK/links.tsv" fallback="$EXPORT_WORK/chunk.999999" kind state addr fspath dest target row
+  local links="$EXPORT_WORK/links.tsv" fallback="$EXPORT_WORK/chunk.999999" kind state addr fspath dest target wof row
   N_LINKED=0
   : > "$EXPORT_WORK/links.rows"
   [[ -s "$links" ]] || return 0
   info "Linking $(wc -l < "$links") more names of files already exported (NTFS hard links), so their data is stored once."
   # For each link, the exported copy's row if it was written; otherwise the link is exported on its own.
-  while IFS=$'\t' read -r kind state addr fspath dest target row; do
+  while IFS=$'\t' read -r kind state addr fspath dest target wof row; do
+    if [[ "$wof" == - ]]; then wof=""; fi
     if [[ "$kind" == "ok" ]] && mkdir -p -- "$(dirname -- "$OUTBASE/$dest")" \
          && ln -- "$OUTBASE/$target" "$OUTBASE/$dest" 2>> "$EXPORT_WORK/links.err"; then
       printf '%s\n' "$row" >> "$EXPORT_WORK/links.rows"
       N_LINKED=$(( N_LINKED + 1 ))
     else
-      printf 'file\t%s\t%s\t%s\t%s\n' "$state" "$addr" "$fspath" "$dest" >> "$fallback"
+      printf 'file\t%s\t%s\t%s\t%s\t%s\n' "$state" "$addr" "$fspath" "$dest" "$wof" >> "$fallback"
     fi
   done < <(cat "$EXPORT_WORK"/chunk.??????.rows > "$EXPORT_WORK/exported.rows"
            awk -F'\t' -v OFS='\t' '
-      FILENAME == ARGV[1] { if ($5 == "file" && $1 ~ /^(verified|size-mismatch|read-error)$/) row[$2] = $0; next }
+      FILENAME == ARGV[1] { if ($5 == "file" && $1 ~ /^(verified|size-mismatch|read-error|decompressed|decompress-error|not-decompressed|placeholder)$/) row[$2] = $0; next }
       {
-        if (!($6 in row)) { print "fallback", $2, $3, $4, $5, $6, ""; next }
+        w = ($7 == "") ? "-" : $7   # read with a tab IFS joins empty fields: never leave one empty
+        if (!($6 in row)) { print "fallback", $2, $3, $4, $5, $6, w, ""; next }
         n = split(row[$6], r, "\t")
         r[1] = "linked"; r[2] = $5; r[19] = $4; r[22] = $6
         line = r[1]; for (i = 2; i <= 22; i++) line = line "\t" r[i]
-        print "ok", $2, $3, $4, $5, $6, line
+        print "ok", $2, $3, $4, $5, $6, w, line
       }' "$EXPORT_WORK/exported.rows" "$links")
   if [[ -s "$fallback" ]]; then
     warn "$(wc -l < "$fallback") names could not be linked to an exported copy; exporting them separately."
@@ -1068,7 +1526,8 @@ assemble_export() {   # joins the chunk outputs in worklist order and counts the
   awk -F'\t' 'NR > 1 && $5 == "file" && $9 != "" { print $9 "  " $2 }' "$META" > "$FILE_HASHES"
 
   read -r ALLOC_COUNT ALLOC_BYTES DEL_COUNT DEL_BYTES N_FILES N_VERIFIED N_SIZE N_READERR N_FAILED \
-          N_WRITEERR N_LINKED LINKED_BYTES N_MTIME N_DIRS N_REUSED N_SKIPPED < <(awk -F'\t' '
+          N_WRITEERR N_LINKED LINKED_BYTES N_MTIME N_DIRS N_REUSED N_SKIPPED \
+          N_DECOMP N_DECERR N_NODECOMP N_PLACEHOLDER < <(awk -F'\t' '
     NR == 1 { next }
     $5 == "file" {
       files++
@@ -1077,13 +1536,15 @@ assemble_export() {   # joins the chunk outputs in worklist order and counts the
       else if ($1 == "read-error") r++; else if ($1 == "FAILED") f++
       else if ($1 == "write-error") w++
       else if ($1 == "linked") { l++; lb += $7 }
+      else if ($1 == "decompressed") dc2++; else if ($1 == "decompress-error") de++
+      else if ($1 == "not-decompressed") nd++; else if ($1 == "placeholder") ph++
       if ($10 ~ /mtime/) m++
       next
     }
     $5 == "dir"    { dirs++; next }
     $5 == "reused" { reused++; next }
     { skipped++ }
-    END { printf "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", ac, ab, dc, db, files, v, s, r, f, w, l, lb, m, dirs, reused, skipped }' "$META")
+    END { printf "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", ac, ab, dc, db, files, v, s, r, f, w, l, lb, m, dirs, reused, skipped, dc2, de, nd, ph }' "$META")
 }
 
 apply_folder_times() {   # after every file is written, since writing into a folder changes its times
@@ -1693,6 +2154,9 @@ report_mapping() {
     echo "  3. Image byte offset = $OFFSET * $SECTOR + unit * $UNIT"
     echo "  4. Export it again: icat -b $SECTOR -o $OFFSET \"$IMAGE\" <address> | sha256sum"
     echo "     gives the hash in files.sha256 and in the row's sha256_image column."
+    echo "     A decompressed (WOF) file's data is in its :WofCompressedData stream: the"
+    echo "     stream's own row has its address, and icat of that address gives the"
+    echo "     compressed data, which this script decompressed to the copy."
     return 0
   fi
   echo "Mapping a carved file back to the image"
@@ -1723,6 +2187,12 @@ report_export() {
   echo "                    $DEL_COUNT deleted in 02_deleted/ ($DEL_BYTES bytes)"
   echo "                    including NTFS system files (\$MFT, \$LogFile, ...) and alternate data streams"
   echo "Verification      : $N_VERIFIED verified, $N_SIZE size mismatches, $N_READERR read errors, $N_WRITEERR write errors, $N_FAILED FAILED"
+  if (( N_DECOMP + N_DECERR + N_NODECOMP )); then
+    echo "WOF compressed    : $N_DECOMP decompressed, $N_DECERR decompress errors, $N_NODECOMP not decompressed (python3 missing)"
+  fi
+  if (( N_PLACEHOLDER )); then
+    echo "Placeholders      : $N_PLACEHOLDER file(s) whose content is not in this volume (cloud or WIMBoot); see export_errors.tsv"
+  fi
   if (( N_LINKED )); then
     echo "Hard links        : $N_LINKED other names of exported files (NTFS hard links), linked to that copy ($LINKED_BYTES bytes not stored twice)"
   fi
@@ -1735,8 +2205,7 @@ report_export() {
     echo "Read/write errors : 03_filesystem/export_errors.tsv"
   fi
   if (( N_SHORT )); then
-    echo "Shortened names   : $N_SHORT longer than the output filesystem's $NAME_MAX-byte limit;"
-    echo "                    03_filesystem/shortened_names.tsv lists the original and exported paths"
+    echo "Shortened names   : $N_SHORT longer than the output filesystem's $NAME_MAX-byte limit (03_filesystem/shortened_names.tsv)"
   fi
   echo "Bodyfile          : 03_filesystem/bodyfile.txt ($BODY_ENTRIES entries, $BODY_DELETED deleted)"
   echo "Timeline          : $TIMELINE_NOTE"
@@ -1773,6 +2242,19 @@ report_export() {
   echo "  - FAILED         the copy was written but differs from the image data"
   echo "  - linked         another name of a file already exported (an NTFS hard link):"
   echo "                   a hard link to that copy, named in its hardlink_of column"
+  echo "  - decompressed   a file Windows compressed with WOF (CompactOS, compact /exe):"
+  echo "                   its own data stream is empty, so its data was read from its"
+  echo "                   :WofCompressedData stream and decompressed (XPRESS or LZX, as"
+  echo "                   its reparse point states); sha256_image is the hash of the"
+  echo "                   decompressed data, taken as it left the decompressor"
+  echo "  - decompress-error  a WOF file whose stream could not all be read or"
+  echo "                   decompressed (usual for deleted ones); the parts that could"
+  echo "                   not are zeros, details in export_errors.tsv"
+  echo "  - not-decompressed  a WOF file exported without python3: the copy holds zeros;"
+  echo "                   its data is in the :WofCompressedData file next to it"
+  echo "  - placeholder    the file's content is not in this volume: a cloud file"
+  echo "                   (OneDrive) that was never downloaded, or a WIMBoot file; the"
+  echo "                   copy holds zeros where the content is missing"
   echo
   echo "Metadata"
   echo "  - metadata.tsv has a row for every file, stream and folder, and for every entry"
@@ -1821,6 +2303,7 @@ report_tools() {   # which tools did what in this step, with their versions
   if [[ "$MODE" == "region" ]] && (( HAVE_ENT )); then used+=("ent"); fi
   if [[ "${BE_NOTE:-}" == run* ]]; then used+=("bulk_extractor $V_BE"); fi
   if [[ "$MODE" == "export" ]] && have perl; then used+=("perl $V_PERL"); fi
+  if [[ "$MODE" == "export" ]] && (( ${N_DECOMP:-0} + ${N_DECERR:-0} )); then used+=("python3 $V_PY"); fi
   if [[ "$MODE" == "export" && -n "${IMG_SHA:-}" ]]; then used+=("e2fsprogs $V_E2FS"); fi
   used+=("coreutils $V_CORE")
   echo "Tools used        : $(join_list "${used[@]}")"
@@ -1869,6 +2352,9 @@ report_tools() {   # which tools did what in this step, with their versions
     if (( ${DIG_HOLES:-0} )); then tool_line "util-linux $V_UTIL" "fallocate --dig-holes: in copies of 64 MiB or more, long runs of zeros stored sparse"; fi
     if (( ${N_LINKED:-0} )); then tool_line "ln (coreutils)" "other names of a file (NTFS hard links) linked to its one copy"; fi
     if have perl; then tool_line "perl $V_PERL" "setxattr: each copy's metadata as user.* extended attributes"; fi
+    if (( ${N_DECOMP:-0} + ${N_DECERR:-0} )); then
+      tool_line "python3 $V_PY" "decompressed the WOF-compressed files (XPRESS or LZX) with the decoder built into this script"
+    fi
     if [[ -n "${IMG_SHA:-}" ]]; then
       tool_line "e2fsprogs $V_E2FS" "mke2fs -d: built export.img; debugfs: wrote the original times into it; e2fsck: checked it"
       if [[ -n "${MOUNTPOINT:-}" ]]; then
@@ -2187,7 +2673,7 @@ step_results() {   # the main results of one step, from its REPORT.txt
     /^Exported files/                   { print; more = 1; next }
     more && /^  +[0-9]+ deleted/        { sub(/^ +/, ""); print "                    " $0; more = 0; next }
                                         { more = 0 }
-    /^Verification  / || /^Shortened names/ { print; next }
+    /^Verification  / || /^Shortened names/ || /^WOF compressed/ || /^Placeholders / { print; next }
     /^Duplicate groups/ && $4 != "0"    { print; next }
     /^(Stored once|Hard links) /        { print; next }
     /^Tools used /                      { print; next }
@@ -2277,7 +2763,7 @@ meta_inside() {   # the partition table structures within sectors $1 .. $1 + $2 
 }
 
 report_layout() {   # every part of the disk in order: what it is, what was done with it, and why
-  local row kind start len desc fstype end k k2 r rstart rlen
+  local row kind start len desc fstype end k k2 r rstart rlen hits
   echo "Disk layout: what each part of the disk is, what was done with it, and why"
   echo "  (sectors of $SECTOR bytes, as listed by mmls; step folders are under $ALL_ROOT)"
   for row in "${LAYOUT[@]}"; do
@@ -2327,7 +2813,8 @@ report_layout() {   # every part of the disk in order: what it is, what was done
             echo "    Carved:"; step_ref "$k" 6
             if [[ -f "$ALL_ROOT/${STEP_NAMES[$k]}/05_sigfind/boot_sectors.tsv" ]]; then
               echo "    Found inside:"
-              region_hits "$k"
+              hits="$(region_hits "$k")"
+              if [[ -n "$hits" ]]; then printf '%s\n' "$hits"; else echo "      No boot sectors (no sector ends in 0x55AA)."; fi
             fi
           fi
         fi ;;
@@ -2373,6 +2860,10 @@ report_findings() {   # totals across every step
         printf "  Files exported    : %d allocated (%s) and %d deleted (%s), from %d filesystem(s)\n", a, h(ab), d, h(db), n
         printf "                      %d verified, %d stored once as hard links (other names of one file),\n", st["verified"], st["linked"]
         printf "                      %d size mismatches, %d read errors, %d write errors, %d FAILED\n", st["size-mismatch"], st["read-error"], st["write-error"], st["FAILED"]
+        if (st["decompressed"] + st["decompress-error"] + st["not-decompressed"])
+          printf "                      WOF-compressed: %d decompressed, %d with decompress errors, %d not decompressed\n", st["decompressed"], st["decompress-error"], st["not-decompressed"]
+        if (st["placeholder"])
+          printf "                      %d placeholders: content not in the volume (never-downloaded cloud files, WIMBoot)\n", st["placeholder"]
       }' "${metas[@]}"
   else
     echo "  Files exported    : none"
@@ -2459,7 +2950,8 @@ write_all_report() {
     echo "Carved output     : $ALL_ROOT/carved/"
     echo "Extracted files   : $ALL_ROOT/extracted/"
     echo "Tool versions     : sleuthkit $V_TSK, foremost ${V_FM:-not installed}, PhotoRec ${V_PR:-not installed},"
-    echo "                    scalpel ${V_SC:-not installed}, bulk_extractor ${V_BE:-not installed}, coreutils $V_CORE"
+    echo "                    scalpel ${V_SC:-not installed}, bulk_extractor ${V_BE:-not installed}, coreutils $V_CORE,"
+    echo "                    python3 ${V_PY:-not installed}"
     echo "                    (each step's REPORT.txt lists the tools it used and what each did)"
     echo
     report_findings
@@ -2492,7 +2984,10 @@ write_all_report() {
 }
 
 make_bundle() {   # reports, logs and metadata of every step, without the recovered files
-  ( cd "$ALL_ROOT" && find "$RUN_NAME" carved extracted -type f \( -path '*/debug/*' -o -name REPORT.txt -o -name carve.log \
+  # The exported files are left out by pruning their trees, so that a recovered
+  # file called REPORT.txt, or one in a folder called debug, is never included.
+  ( cd "$ALL_ROOT" && find "$RUN_NAME" carved extracted \( -path 'extracted/*/01_allocated' -o -path 'extracted/*/02_deleted' \) -prune \
+        -o -type f \( -path '*/debug/*' -o -name REPORT.txt -o -name carve.log \
         -o -name 'manifest.sha256*' -o -name duplicates.txt -o -name entropy_map.tsv -o -name audit.txt \
         -o -name photorec.log -o -path '*/05_sigfind/*' -o -name INCOMPLETE -o -name scalpel_custom.conf \
         -o -path '*/03_filesystem/metadata.tsv' -o -path '*/03_filesystem/fsstat.txt' \
