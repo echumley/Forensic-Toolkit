@@ -177,6 +177,7 @@ pnpm-debug.log*
 .claude/shell-snapshots/
 .claude/ide/
 .claude/worktrees/
+CLAUDE.md
 CLAUDE.local.md
 .mcp.local.json
 *.local.mcp.json
