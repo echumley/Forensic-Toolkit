@@ -299,7 +299,10 @@ def _export_file(cfg, addr, fspath, dest, wof_addr, esize, times8, flags, errlin
                 tee.write(b)
             p.stdout.close()
             rc_i = p.wait()
-            if "Reparse Point" in flags and "Sparse" in flags:
+            # Only a file's own data can be a placeholder. Its named streams (file:stream; Windows names
+            # cannot hold ':') share its reparse point and flags, but hold their own data, such as the
+            # :WofCompressedData stream of a WOF-compressed file.
+            if "Reparse Point" in flags and "Sparse" in flags and ":" not in fspath.rsplit("/", 1)[-1]:
                 why = placeholder_kind(cfg, addr.split("-", 1)[0])
         src = tee.close()
         emsg = _errtext(e1)
