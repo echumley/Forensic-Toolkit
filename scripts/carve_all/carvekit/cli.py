@@ -4,6 +4,7 @@ import argparse
 import os
 import platform
 import re
+import shutil
 import signal
 import sys
 
@@ -198,6 +199,7 @@ class Run:
         self.arch = platform.machine()
         self.scalpel_note = self.nodata = ""
         self.skipped = []
+        self.output_warnings = []
         self.carve_failed = set()
         self.v = {}
         self.debug_dir = ""
@@ -397,6 +399,12 @@ def prepare_output(r):
         die(f"Output directory exists and is not empty: {r.outbase}")
     os.makedirs(r.outbase, exist_ok=True)
     r.outbase = os.path.realpath(r.outbase)
+    if r.mode in ("export", "all"):
+        fatal, minor = probe_output(r.outbase)
+        if fatal:
+            die(f"The output filesystem at {r.outbase} cannot hold an export: {'; '.join(fatal)}. Use an ext4, "
+                "XFS or btrfs folder for -o.")
+        r.output_warnings = minor
     if r.be_existing:
         r.be_existing = os.path.realpath(r.be_existing)
 
@@ -425,6 +433,37 @@ def prepare_output(r):
         LOG.verbose = True
 
 
+def probe_output(folder):
+    """What the output filesystem cannot do that an export needs: ([fatal problems], [lesser ones])."""
+    probe = os.path.join(folder, ".fs_probe")
+    os.makedirs(probe)
+    fatal, minor = [], []
+    try:
+        with open(os.path.join(probe, "case"), "w") as f:
+            f.write("lower")
+        with open(os.path.join(probe, "CASE"), "w") as f:
+            f.write("upper")
+        with open(os.path.join(probe, "case")) as f:
+            if f.read() != "lower":
+                fatal.append("it ignores case in names, so files whose names differ only in case (which NTFS "
+                             "can hold) would overwrite each other")
+        try:
+            open(os.path.join(probe, "file:stream"), "w").close()
+        except OSError:
+            fatal.append("it does not allow ':' in names, which alternate data streams are exported with")
+        try:
+            os.setxattr(os.path.join(probe, "case"), "user.forensic.probe", b"1")
+        except (OSError, AttributeError):   # AttributeError: no os.setxattr on this platform
+            minor.append("no user extended attributes: the metadata will only be in metadata.tsv")
+        try:
+            os.link(os.path.join(probe, "case"), os.path.join(probe, "link"))
+        except OSError:
+            minor.append("no hard links: other names of a file (NTFS hard links) will be separate copies")
+    finally:
+        shutil.rmtree(probe, ignore_errors=True)
+    return fatal, minor
+
+
 def write_environment(r):
     """-v: the machine, tools and filesystems, for troubleshooting a run."""
     out = []
@@ -450,7 +489,6 @@ def write_environment(r):
                          "scalpel", "bulk-extractor", "ent", "e2fsprogs", "udisks2", "util-linux", "python3"])
     tools = ["mmls", "fsstat", "fls", "icat", "istat", "ifind", "blkls", "blkcalc", "mactime", "foremost", "photorec",
              "scalpel", "bulk_extractor", "ent", "mke2fs", "debugfs", "e2fsck", "udisksctl", "fallocate"]
-    import shutil
     section("tools", text="\n".join(f"{t:<15} {shutil.which(t) or 'not installed'}" for t in tools))
     section("foremost.conf", ["ls", "-l", "/etc/foremost.conf", "/usr/local/etc/foremost.conf"])
     section("CPUs", text=str(r.threads))
@@ -493,6 +531,8 @@ def print_header(r):
             LOG.echo(f"    bulk_extractor {tool_version('.', ['bulk_extractor', '-V'])}")
     if r.skipped:
         LOG.warn(f"Optional tools not installed, skipping: {', '.join(r.skipped)}.")
+    for w in r.output_warnings:
+        LOG.warn(f"Output filesystem: {w}.")
 
 
 def _on_term(signum, frame):
