@@ -64,7 +64,11 @@ def main():
               f"got {row and row['units_reused']!r}")
         if "sha256" in case:
             check(f"{name}: content", row is not None and row["sha256_export"] == case["sha256"])
+    # EFS-encrypted files (item 3).
+    check("efs.txt: status encrypted-efs", meta.get("efs.txt", {}).get("status") == "encrypted-efs",
+          f"got {meta.get('efs.txt', {}).get('status')}")
     report = open(os.path.join(out, "REPORT.txt")).read()
+    check("report counts the EFS-encrypted file", "EFS encrypted     : 1 file(s)" in report)
     check("report counts the reused deleted files", "Deleted, reused   : 1 overwritten, 1 partly overwritten" in report)
 
     print(f"\n{'all checks passed' if not failed else f'{failed} check(s) failed'}")

@@ -347,6 +347,7 @@ In `metadata.tsv`, `status` is one of:
 - `decompress-error`: a WOF-compressed file whose stream could not all be read or decompressed, usually a deleted file whose clusters were reused; the parts that could not are zeros, details in `export_errors.tsv`
 - `overwritten`: a deleted file whose every data unit (cluster on NTFS, sector on FAT and exFAT) is allocated again, to a file or structure that came later; the copy holds that later data, not the deleted file's. `units_reused` gives the count, such as `8/8`
 - `partly-overwritten`: a deleted file some of whose data units are allocated again; those parts of the copy hold later data, and `units_reused` says how many, such as `4/8`
+- `encrypted-efs`: a file with NTFS's Encrypted flag (EFS); the copy matches the image but holds the ciphertext, which needs the user's EFS certificate and private key to read
 - `placeholder`: the file's content is not in this volume (a OneDrive file that was never downloaded, a WIMBoot file, or a WOF-compressed file whose `:WofCompressedData` stream is gone); the copy holds zeros where content is missing, and `export_errors.tsv` says which kind it is
 - `folder`, or `not exported: <reason>`
 

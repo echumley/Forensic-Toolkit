@@ -104,6 +104,9 @@ def report_export(r):
         L.append(f"WOF compressed    : {r.n_decomp} decompressed, {r.n_decerr} decompress errors")
     L.append(f"Deleted, reused   : {r.n_overwritten} overwritten, {r.n_partly} partly overwritten "
              f"(data {r.reuse_note})")
+    if r.n_efs:
+        L.append(f"EFS encrypted     : {r.n_efs} file(s) with NTFS's Encrypted flag: the copies are the ciphertext, "
+                 "which needs the user's EFS key to read")
     if r.n_placeholder:
         L.append(f"Placeholders      : {r.n_placeholder} file(s) whose content is not in this volume (cloud or WIMBoot); "
                  "see export_errors.tsv")
@@ -173,6 +176,9 @@ def report_export(r):
         "                   A deleted file not marked either can still hold later data: a",
         "                   unit freed again after its reuse looks the same as one never",
         "                   reused. Its hash shows only what the image holds now.",
+        "  - encrypted-efs  a file with NTFS's Encrypted flag (EFS): the copy matches the",
+        "                   image, but holds the ciphertext; reading it needs the user's",
+        "                   EFS certificate and private key",
         "  - placeholder    the file's content is not in this volume: a cloud file",
         "                   (OneDrive) that was never downloaded, or a WIMBoot file; the",
         "                   copy holds zeros where the content is missing",

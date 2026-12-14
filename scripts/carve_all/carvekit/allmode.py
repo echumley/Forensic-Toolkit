@@ -195,7 +195,7 @@ def step_results(d):
                 more = False
                 continue
             more = False
-            if re.match(r"^(Verification  |Shortened names|WOF compressed|Placeholders |Deleted, reused )", line):
+            if re.match(r"^(Verification  |Shortened names|WOF compressed|Placeholders |Deleted, reused |EFS encrypted )", line):
                 out.append(line)
             elif line.startswith("Duplicate groups") and len(line.split()) > 3 and line.split()[3] != "0":
                 out.append(line)
@@ -368,6 +368,8 @@ def report_findings(r):
         if g("overwritten", 0) + g("partly-overwritten", 0):
             L.append(f"                      {g('overwritten', 0)} deleted files overwritten and {g('partly-overwritten', 0)} "
                      "partly overwritten: their copies hold later data")
+        if g("encrypted-efs", 0):
+            L.append(f"                      {g('encrypted-efs')} EFS-encrypted: their copies are the ciphertext")
         if g("placeholder", 0):
             L.append(f"                      {g('placeholder')} placeholders: content not in the volume "
                      "(never-downloaded cloud files, WIMBoot)")

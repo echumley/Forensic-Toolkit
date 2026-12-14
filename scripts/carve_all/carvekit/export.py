@@ -25,7 +25,7 @@ META_COLS = ["status", "export_path", "address", "state", "type", "size_metadata
 TIME_COLS = META_COLS[10:18]
 # Statuses of a file whose data was written: another name of it can be linked to that copy.
 EXPORTED = {"verified", "size-mismatch", "read-error", "decompressed", "decompress-error", "placeholder",
-            "overwritten", "partly-overwritten"}
+            "overwritten", "partly-overwritten", "encrypted-efs"}
 
 
 # ---------------------------------------------------------------- istat
@@ -463,6 +463,9 @@ def export_entries(cfg, idx, entries):
                         status = "overwritten"
                     elif used:
                         status = "partly-overwritten"
+            # NTFS's Encrypted flag (EFS): the copy is the ciphertext, exactly as on the disk.
+            if status == "verified" and "Encrypted" in flags.split(", "):
+                status = "encrypted-efs"
             row = [status, dest, addr, state, kind, esize, wsize, src, dst, times] + times8 + \
                 [fspath, flags, secid, "", reused]
             rows.write("\t".join(row) + "\n")
@@ -725,6 +728,7 @@ def assemble_export(r, nchunks, fallback, link_rows, link_errs):
     r.n_decomp, r.n_decerr = st.get("decompressed", 0), st.get("decompress-error", 0)
     r.n_placeholder = st.get("placeholder", 0)
     r.n_overwritten, r.n_partly = st.get("overwritten", 0), st.get("partly-overwritten", 0)
+    r.n_efs = st.get("encrypted-efs", 0)
     return rows
 
 
