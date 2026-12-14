@@ -8,7 +8,7 @@ import signal
 import sys
 
 from . import VERSION, allmode, step
-from .common import (ERRS, LOG, PIPE, STDOUT, Fatal, dec, die, have, run, set_trace, size, stamp, tool_version, ts,
+from .common import (HASH_BY_LENGTH, ERRS, LOG, PIPE, STDOUT, Fatal, dec, die, have, run, set_trace, size, stamp, tool_version, ts,
                      vnum, write_text)
 from .tsk import Disk
 
@@ -17,12 +17,12 @@ NAME
   carve_all_win.py - multi-tool file carving and export of a Windows (NTFS) disk image
 
 SYNOPSIS
-  carve_all_win.py -i IMAGE -A [-o OUTDIR] [-e SHA256] [-b SECTOR_SIZE]
+  carve_all_win.py -i IMAGE -A [-o OUTDIR] [-e HASH] [-b SECTOR_SIZE]
                    [-j THREADS] [-S] [-B] [-C] [-I] [-D] [-v]
-  carve_all_win.py -i IMAGE [-o OUTDIR] [-e SHA256] [-b SECTOR_SIZE]
+  carve_all_win.py -i IMAGE [-o OUTDIR] [-e HASH] [-b SECTOR_SIZE]
                    [-p OFFSET | -r START:COUNT [-X BE_DIR] [-F]]
                    [-j THREADS] [-S] [-B] [-C] [-D] [-v]
-  carve_all_win.py -i IMAGE -E [-p OFFSET] [-o OUTDIR] [-e SHA256]
+  carve_all_win.py -i IMAGE -E [-p OFFSET] [-o OUTDIR] [-e HASH]
                    [-b SECTOR_SIZE] [-j THREADS] [-I] [-D] [-v]
   carve_all_win.py -h | -V
 
@@ -103,7 +103,8 @@ OPTIONS
                   folder to put carved/, extracted/ and the run folder in;
                   it may hold other things, but carved/ and extracted/
                   must be empty or absent
-  -e SHA256       expected SHA-256 of the image, checked before the run
+  -e HASH         expected hash of the image, checked before the run: SHA-256,
+                  or the MD5 or SHA-1 of an acquisition log
   -b SECTOR_SIZE  bytes per sector: 512 (default) or 4096 for 4Kn disks
   -p OFFSET       volume and export modes: start sector of the volume.
                   Volume mode takes NTFS, FAT and exFAT (carve others
@@ -179,6 +180,7 @@ class Run:
     def __init__(self):
         self.self_path = ""
         self.image = self.outbase = self.expected = self.region = self.be_existing = ""
+        self.expected_algo = "sha256"
         self.offset = None
         try:
             self.threads = len(os.sched_getaffinity(0))
@@ -282,8 +284,9 @@ def validate(r):
         if not re.fullmatch(r"[0-9]+", r.raw_offset):
             die("-p must be a sector number.")
         r.offset = int(r.raw_offset)
-    if r.expected and not re.fullmatch(r"[0-9a-f]{64}", r.expected):
-        die("-e must be a 64-character SHA-256.")
+    if r.expected and not (re.fullmatch(r"[0-9a-f]+", r.expected) and len(r.expected) in HASH_BY_LENGTH):
+        die("-e must be a SHA-256 (64 hex digits), SHA-1 (40) or MD5 (32).")
+    r.expected_algo = HASH_BY_LENGTH.get(len(r.expected), "sha256")
 
     r.mode = "export" if r.do_export else "volume"
     if r.do_all:

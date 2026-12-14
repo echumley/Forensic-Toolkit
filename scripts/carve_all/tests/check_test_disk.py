@@ -8,6 +8,7 @@ and exits 1 if any fails.
 """
 
 import csv
+import hashlib
 import json
 import os
 import shutil
@@ -25,11 +26,12 @@ def check(name, ok, detail=""):
     failed += not ok
 
 
-def carve_all(args, out):
+def carve_all(args, out, expect=0):
+    """Runs carve_all_win.py into out; shows its output only if it exits other than expected."""
     if os.path.exists(out):
         shutil.rmtree(out)
     p = subprocess.run([sys.executable, SCRIPT] + args + ["-o", out], capture_output=True, text=True)
-    if p.returncode:
+    if p.returncode != expect:
         print(p.stdout[-3000:], p.stderr[-3000:])
     return p.returncode
 
@@ -70,6 +72,16 @@ def main():
     report = open(os.path.join(out, "REPORT.txt")).read()
     check("report counts the EFS-encrypted file", "EFS encrypted     : 1 file(s)" in report)
     check("report counts the reused deleted files", "Deleted, reused   : 1 overwritten, 1 partly overwritten" in report)
+
+    # -e with the MD5 or SHA-1 of an acquisition log (item 4).
+    data = open(img, "rb").read()
+    for algo in ("md5", "sha1", "sha256"):
+        good = hashlib.new(algo, data).hexdigest()
+        out = os.path.join(runs, f"hash_{algo}")
+        check(f"-e {algo}: the image's own hash is accepted", carve_all(["-i", img, "-r", "0:2048", "-B", "-C", "-e", good], out) == 0)
+        bad = ("0" if good[0] != "0" else "1") + good[1:]
+        check(f"-e {algo}: a wrong hash exits 2",
+              carve_all(["-i", img, "-r", "0:2048", "-B", "-C", "-e", bad], out + "_wrong", expect=2) == 2)
 
     print(f"\n{'all checks passed' if not failed else f'{failed} check(s) failed'}")
     sys.exit(1 if failed else 0)

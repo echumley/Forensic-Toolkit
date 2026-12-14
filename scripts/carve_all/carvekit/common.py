@@ -176,6 +176,22 @@ def sha256_file(path):
             h.update(b)
 
 
+def hash_file(path, algos):
+    """{algorithm: hex digest} of a file, every algorithm in one read."""
+    hs = {a: hashlib.new(a) for a in algos}
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(BUF)
+            if not b:
+                return {a: h.hexdigest() for a, h in hs.items()}
+            for h in hs.values():
+                h.update(b)
+
+
+HASH_NAMES = {"md5": "MD5", "sha1": "SHA-1", "sha256": "SHA-256"}
+HASH_BY_LENGTH = {32: "md5", 40: "sha1", 64: "sha256"}
+
+
 def size(path):
     return os.stat(path).st_size
 

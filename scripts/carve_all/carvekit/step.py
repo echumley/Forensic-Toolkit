@@ -7,7 +7,7 @@ import shutil
 import time
 
 from . import carving, export, extimage, report
-from .common import (ENC, ERRS, LOG, die, enc, parse_sum_line, run, sha256_file, size, sum_line, ts, write_text)
+from .common import (ENC, ERRS, HASH_NAMES, LOG, die, hash_file, enc, parse_sum_line, run, sha256_file, size, sum_line, ts, write_text)
 
 CARVE_FS = ("ntfs", "fat12", "fat16", "fat32", "exfat")
 
@@ -36,14 +36,19 @@ def hash_image_before(r):
                  "and after its last.")
         return
     LOG.info("Hashing the image before the run.")
-    r.pre_sha = sha256_file(r.image)
+    algo = r.expected_algo if r.expected else "sha256"
+    hashes = hash_file(r.image, {"sha256", algo})
+    r.pre_sha = hashes["sha256"]
     LOG.info(f"SHA-256 {r.pre_sha}")
     r.expect_result = "not provided"
     if r.expected:
-        if r.pre_sha != r.expected:
-            die(f"Image SHA-256 does not match the expected value {r.expected}.", 2)
-        r.expect_result = "match"
-        LOG.info("Matches the expected SHA-256.")
+        name = HASH_NAMES[algo]
+        if algo != "sha256":
+            LOG.info(f"{name} {hashes[algo]}")
+        if hashes[algo] != r.expected:
+            die(f"Image {name} does not match the expected value {r.expected}.", 2)
+        r.expect_result = "match" if algo == "sha256" else f"{name} {r.expected}: match"
+        LOG.info(f"Matches the expected {name}.")
 
 
 def hash_image_after(r):

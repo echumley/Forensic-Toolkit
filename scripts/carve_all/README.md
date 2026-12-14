@@ -214,7 +214,7 @@ Run `mmls <image>` first to find partition starts and unallocated ranges, and `f
 |---|---|
 | `-i IMAGE` | Evidence image: raw/dd, or an affuse `.raw` view (required) |
 | `-o OUTDIR` | Output directory. It must be empty or not exist yet. Default: `./carve_<image>_<UTC timestamp>`, or `./export_<image>_<UTC timestamp>` with `-E`. With `-A`: the folder for `carved/`, `extracted/` and the run folder, which may hold other things |
-| `-e SHA256` | Expected SHA-256 of the image |
+| `-e HASH` | Expected hash of the image: its SHA-256, or the MD5 or SHA-1 an acquisition log gives (the length tells which). The image is still read once |
 | `-p OFFSET` | Volume and export modes: start sector of the volume. Volume mode accepts NTFS, FAT and exFAT |
 | `-A` | All mode: carve and export every partition and unallocated range (see [How it works](#how-it-works)) |
 | `-E` | Export mode: export the volume's files instead of carving them |

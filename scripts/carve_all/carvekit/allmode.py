@@ -442,7 +442,7 @@ def write_all_report(r):
          f"Image             : {r.image} ({human(size(r.image))})",
          f"Sector size       : {r.sector} bytes",
          f"Image SHA-256     : {r.pre_sha}",
-         f"Expected SHA-256  : {r.expect_result}",
+         f"Expected hash     : {r.expect_result}",
          f"Integrity         : {r.integrity}",
          "                    (hashed before the first step and after the last; the steps rely on these)",
          f"Carved output     : {r.all_root}/carved/",

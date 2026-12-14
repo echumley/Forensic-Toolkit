@@ -357,7 +357,7 @@ def write_report(r):
          f"Image             : {r.image}",
          f"Sector size       : {r.sector} bytes",
          f"Image SHA-256     : {r.pre_sha}",
-         f"Expected SHA-256  : {r.expect_result}",
+         f"Expected hash     : {r.expect_result}",
          f"Integrity         : {r.integrity}"]
     if r.mode != "region":
         L.append(f"Volume            : sector {r.offset}, {r.fstype}, {r.cluster}-byte clusters")
