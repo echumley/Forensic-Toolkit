@@ -404,7 +404,9 @@ def report_findings(r):
                     L.append(f"                      {f:<10} {sum(1 for x in fh if not x.startswith(b'#'))}")
     else:
         L.append("  bulk_extractor    : not run (skipped with -B, or not installed)")
-    L += [f"  Stored once       : {r.n_dedup} carved file(s) are hard links to an identical file of another step,",
+    L += [f"  Also exported     : {r.n_also_exported} carved file(s) are identical to an exported file "
+          "(carved_also_exported.tsv)",
+          f"  Stored once       : {r.n_dedup} carved file(s) are hard links to an identical carve of another step,",
           f"                      so {human(r.dedup_bytes)} is not stored twice; the data each carving step copied out of",
           "                      the image to carve it was deleted once the step succeeded"]
     if r.all_failed:
@@ -428,7 +430,8 @@ How it was found
   Found       A boot sector found in a range was followed up with fsstat; a filesystem it could read
               was exported by name.
   Stored once Identical carved files (same SHA-256, confirmed byte for byte) were replaced by hard links
-              to one copy, preferring an exported file. Exported files are never replaced."""
+              to one copy. Carved files are never linked to exported files, which carry their own
+              times and extended attributes; carved_also_exported.tsv lists the matches instead."""
 
 
 def write_all_report(r):
@@ -507,21 +510,31 @@ def make_bundle(r):
 
 
 def dedupe_all(r):
-    """Across steps: carved files identical to an exported file (kept) or to a carve of another step."""
+    """Across steps: carved files identical to a carve of another step become hard links to it. Carved files
+    are never linked to exported ones, which carry their own times and extended attributes; a carved file
+    identical to an exported file is listed in carved_also_exported.tsv instead."""
     entries = []
+    for m in sorted(glob.glob(os.path.join(r.all_root, "carved", "*", "manifest.sha256"))):
+        entries += carved_files("C", os.path.dirname(m), m)
+    r.n_dedup, r.dedup_bytes = link_identical(entries)
+    if r.n_dedup:
+        LOG.info(f"Stored {r.n_dedup} carved files once across steps, as hard links to an identical carved file "
+                 f"({r.dedup_bytes} bytes not stored twice).")
+
+    exported = {}
     for d in sorted(glob.glob(os.path.join(r.all_root, "extracted", "*", ""))):
         fh = os.path.join(d, "files.sha256")
         if os.path.isfile(fh):
             with open(fh, encoding=ENC, errors=ERRS) as f:
                 for line in f:
                     h, p = parse_sum_line(line.rstrip("\n"))
-                    entries.append(("K", h, os.path.join(d, p)))
-    for m in sorted(glob.glob(os.path.join(r.all_root, "carved", "*", "manifest.sha256"))):
-        entries += carved_files("C", os.path.dirname(m), m)
-    r.n_dedup, r.dedup_bytes = link_identical(entries)
-    if r.n_dedup:
-        LOG.info(f"Stored {r.n_dedup} carved files once across steps, as hard links to an identical exported or "
-                 f"carved file ({r.dedup_bytes} bytes not stored twice).")
+                    exported.setdefault(h, os.path.relpath(os.path.join(d, p), r.all_root))
+    pairs = [(os.path.relpath(p, r.all_root), exported[h]) for _, h, p in entries if h in exported]
+    r.n_also_exported = len(pairs)
+    if pairs:
+        write_text(os.path.join(r.outbase, "carved_also_exported.tsv"),
+                   "carved_file\tidentical_exported_file\n" + "".join(f"{c}\t{e}\n" for c, e in pairs))
+        LOG.info(f"{len(pairs)} carved files are identical to an exported file; listed in carved_also_exported.tsv.")
 
 
 def write_root_manifest(r):

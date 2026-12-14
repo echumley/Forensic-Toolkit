@@ -225,7 +225,7 @@ class Run:
         for k in ("alloc_count", "alloc_bytes", "del_count", "del_bytes", "n_files", "n_verified", "n_size",
                   "n_readerr", "n_failed", "n_writeerr", "n_linked", "linked_bytes", "n_mtime", "n_dirs", "n_reused",
                   "n_skipped", "n_decomp", "n_decerr", "n_placeholder", "n_overwritten", "n_partly", "n_efs", "n_dirtimes", "n_stamped", "n_unstamped",
-                  "n_clamped", "n_dberr", "n_vchecked", "n_vtime", "n_vmissing", "n_vnoattr", "n_vhash", "all_failed"):
+                  "n_clamped", "n_dberr", "n_vchecked", "n_vtime", "n_vmissing", "n_vnoattr", "n_vhash", "all_failed", "n_also_exported"):
             setattr(self, k, 0)
 
 
