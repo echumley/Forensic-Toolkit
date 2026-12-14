@@ -11,6 +11,11 @@ the file's sha256_export, which carvekit took as the data left its own decoder. 
 independent implementation of the same XPRESS Huffman and LZX formats.
 
 Prints a summary and every mismatch; exits 1 if any file differs.
+
+wimlib reads input past the end of a chunk as zero bits, where carvekit rejects the chunk, so on a
+deleted file whose stream's clusters now hold other data wimlib can "decompress" what is not a WOF
+stream at all. On a Windows 11 C: volume all 5,267 intact streams matched, and the two that did not
+were such deleted files: wimlib's output was a browser cache record and a Windows executable header.
 """
 
 import csv
