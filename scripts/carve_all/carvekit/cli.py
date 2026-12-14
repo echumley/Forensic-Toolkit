@@ -219,9 +219,10 @@ class Run:
         self.name_max, self.n_short = 255, 0
         self.body_entries = self.body_deleted = 0
         self.timeline_note = self.xattr_note = ""
+        self.reuse_note, self.alloc_unit = "not checked", ""
         for k in ("alloc_count", "alloc_bytes", "del_count", "del_bytes", "n_files", "n_verified", "n_size",
                   "n_readerr", "n_failed", "n_writeerr", "n_linked", "linked_bytes", "n_mtime", "n_dirs", "n_reused",
-                  "n_skipped", "n_decomp", "n_decerr", "n_placeholder", "n_dirtimes", "n_stamped", "n_unstamped",
+                  "n_skipped", "n_decomp", "n_decerr", "n_placeholder", "n_overwritten", "n_partly", "n_dirtimes", "n_stamped", "n_unstamped",
                   "n_clamped", "n_dberr", "n_vchecked", "n_vtime", "n_vmissing", "n_vnoattr", "n_vhash", "all_failed"):
             setattr(self, k, 0)
 

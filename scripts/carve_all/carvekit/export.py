@@ -21,10 +21,11 @@ TXT = {"encoding": ENC, "errors": ERRS, "newline": "\n"}
 META_COLS = ["status", "export_path", "address", "state", "type", "size_metadata", "size_written",
              "sha256_image", "sha256_export", "times_applied", "si_created", "si_modified", "si_mft_modified",
              "si_accessed", "fn_created", "fn_modified", "fn_mft_modified", "fn_accessed", "fs_path", "flags",
-             "security_id", "hardlink_of"]
+             "security_id", "hardlink_of", "units_reused"]
 TIME_COLS = META_COLS[10:18]
 # Statuses of a file whose data was written: another name of it can be linked to that copy.
-EXPORTED = {"verified", "size-mismatch", "read-error", "decompressed", "decompress-error", "placeholder"}
+EXPORTED = {"verified", "size-mismatch", "read-error", "decompressed", "decompress-error", "placeholder",
+            "overwritten", "partly-overwritten"}
 
 
 # ---------------------------------------------------------------- istat
@@ -224,6 +225,66 @@ def placeholder_kind(cfg, entry):
     return ""
 
 
+_BITMAP = {}
+_RUN = re.compile(r"^\s*Starting address: (\d+|X), length: (\d+)\s*(Sparse)?")
+
+
+def allocation_bitmap(r, path):
+    """Writes the volume's allocated data units (clusters on NTFS, sectors on FAT and exFAT) as a bit array,
+    from blkls -l -a; returns sleuthkit's name for the unit, or None if blkls failed."""
+    p = popen(r.disk.cmd("blkls", r.offset, ["-l", "-a"]), stdout=PIPE, stderr=DEVNULL)
+    bm, unit = bytearray(), "unit"
+    for line in p.stdout:
+        a, _, rest = line.rstrip(b"\n").partition(b"|")
+        if not a.isdigit():
+            if a == b"blkls":
+                unit = dec(rest.rsplit(b"|", 1)[-1]).lower() or unit
+            continue
+        n = int(a)
+        if n >> 3 >= len(bm):
+            bm.extend(bytes(max((n >> 3) + 1 - len(bm), 1 << 20)))
+        bm[n >> 3] |= 1 << (n & 7)
+    p.stdout.close()
+    if p.wait():
+        return None
+    with open(path, "wb") as f:
+        f.write(bm)
+    return unit
+
+
+def data_runs(cfg, addr):
+    """(first unit, count) of each run of the attribute at addr (entry-type-id), or of the file's data on
+    filesystems without attributes (FAT, exFAT, ext); sparse runs left out."""
+    entry, _, tid = addr.partition("-")
+    p = run(["istat", "-r", "-b", str(cfg["sector"]), "-o", str(cfg["offset"]), cfg["image"], entry],
+            stdout=PIPE, stderr=DEVNULL)
+    runs, take = [], not tid
+    for line in dec(p.stdout or b"").split("\n"):
+        if line.startswith("Type: "):
+            take = bool(tid) and f"({tid})" in line
+            continue
+        m = _RUN.match(line)
+        if m and take and m.group(1) != "X" and not m.group(3):
+            runs.append((int(m.group(1)), int(m.group(2))))
+    return runs
+
+
+def units_reused(cfg, addr):
+    """(units now allocated, units) of the data of a deleted file's attribute."""
+    path = cfg["alloc"]
+    if path not in _BITMAP:
+        with open(path, "rb") as f:
+            _BITMAP[path] = f.read()
+    bm = _BITMAP[path]
+    used = total = 0
+    for start, count in data_runs(cfg, addr):
+        total += count
+        for u in range(start, start + count):
+            if u >> 3 < len(bm) and bm[u >> 3] >> (u & 7) & 1:
+                used += 1
+    return used, total
+
+
 class _Tee:
     """Writes the copy and hashes the data it is given; a write error stops the writing, not the hashing."""
 
@@ -392,8 +453,19 @@ def export_entries(cfg, idx, entries):
                 status = "not exported: sparse, as large as the volume"
             else:
                 status = "not exported: not a regular file"
-            row = [status, dest, addr, state, kind, esize, wsize, src, dst, times] + times8 + [fspath, flags, secid]
-            rows.write("\t".join(row) + "\t\n")
+            # A deleted file's clusters may have gone to another file since: its copy then holds that data.
+            reused = ""
+            if kind == "file" and state == "deleted" and status in EXPORTED and cfg.get("alloc"):
+                used, total = units_reused(cfg, wof_addr or addr)
+                if total:
+                    reused = f"{used}/{total}"
+                    if used == total:
+                        status = "overwritten"
+                    elif used:
+                        status = "partly-overwritten"
+            row = [status, dest, addr, state, kind, esize, wsize, src, dst, times] + times8 + \
+                [fspath, flags, secid, "", reused]
+            rows.write("\t".join(row) + "\n")
     return idx
 
 
@@ -465,7 +537,19 @@ def export_files(r):
                  f"they are exported shortened, as listed in {r.shortened}.")
 
     cfg = {"image": r.image, "sector": r.sector, "offset": r.offset, "outbase": r.outbase, "work": r.export_work,
-           "dig_holes": have("fallocate")}
+           "dig_holes": have("fallocate"), "alloc": None}
+    # Which data units are allocated now, to tell which deleted files' data has been reused since.
+    r.reuse_note = "no deleted files"
+    if any(e[0] == "file" and e[1] == "deleted" for e in work):
+        LOG.info("Reading which data units of the volume are allocated (blkls), to check deleted files' data.")
+        path = os.path.join(r.export_work, "allocated.bitmap")
+        r.alloc_unit = allocation_bitmap(r, path)
+        if r.alloc_unit:
+            cfg["alloc"] = path
+            r.reuse_note = f"checked: each deleted file's {r.alloc_unit}s against those allocated now (blkls)"
+        else:
+            r.reuse_note = "not checked: blkls failed"
+            LOG.warn("blkls could not list the allocated data units; deleted files are not checked for reused data.")
     r.dig_holes = cfg["dig_holes"]
     nchunks = run_export_workers(r, cfg, work)
     link_rows, link_errs, fallback = link_hardlinks(r, cfg, links, nchunks)
@@ -566,7 +650,7 @@ def link_hardlinks(r, cfg, links, nchunks):
                 errs.append(f"{addr}\t{fspath}\tln: {dest}: {e.strerror}")
                 row = None
         if row:
-            row = (row + [""] * 22)[:22]
+            row = (row + [""] * len(META_COLS))[:len(META_COLS)]
             row[0], row[1], row[18], row[21] = "linked", dest, fspath, target
             link_rows.append(row)
             r.n_linked += 1
@@ -640,6 +724,7 @@ def assemble_export(r, nchunks, fallback, link_rows, link_errs):
     r.n_writeerr, r.n_linked = st.get("write-error", 0), st.get("linked", 0)
     r.n_decomp, r.n_decerr = st.get("decompressed", 0), st.get("decompress-error", 0)
     r.n_placeholder = st.get("placeholder", 0)
+    r.n_overwritten, r.n_partly = st.get("overwritten", 0), st.get("partly-overwritten", 0)
     return rows
 
 

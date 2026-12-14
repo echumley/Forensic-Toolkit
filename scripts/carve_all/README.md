@@ -64,7 +64,7 @@ With `-A`, `-o` names the folder that gets `carved/`, `extracted/` and the run f
 
 1. Finds the largest NTFS partition, or uses the one given with `-p`. With `-p`, any filesystem sleuthkit can read is accepted, such as the FAT32 EFI partition.
 2. Lists every file and folder, deleted ones included, with `fls`. Writes a bodyfile and builds a UTC timeline from it with `mactime`.
-3. Exports every file with `icat`, using `-j` parallel workers. Allocated files go to `01_allocated/` and deleted files to `02_deleted/`. This includes NTFS alternate data streams (as `<file>:<stream>`) and the NTFS system files (`$MFT`, `$LogFile`, `$Secure:$SDS`, `$Extend/$UsnJrnl:$J` and so on). Only deleted files whose metadata still points at their data are exported. Their clusters may have been reused since, so check the content.
+3. Exports every file with `icat`, using `-j` parallel workers. Allocated files go to `01_allocated/` and deleted files to `02_deleted/`. This includes NTFS alternate data streams (as `<file>:<stream>`) and the NTFS system files (`$MFT`, `$LogFile`, `$Secure:$SDS`, `$Extend/$UsnJrnl:$J` and so on). Only deleted files whose metadata still points at their data are exported. Each deleted file's clusters are checked against the volume's allocation (`blkls`): if some or all of them belong to something else now, the file is marked `partly-overwritten` or `overwritten`, and `units_reused` in `metadata.tsv` says how many. On a Windows 11 test disk that was 6,158 of the 7,191 deleted files exported. A cluster freed again after it was reused looks the same as one never reused, so a deleted file not marked can still hold later data.
 4. **Verifies each file:** hashes it as it is read from the image and again after it is written, and checks its size against its metadata. The hashes go to `files.sha256`. A file that could not be written, or does not match the image, makes the run exit with status 1.
    - **WOF-compressed files** (see [WOF-compressed files](#wof-compressed-files)) are decompressed from their `:WofCompressedData` stream, and hashed as they leave the decompressor and again once written.
    - **Placeholders** are files whose content is not in the volume at all: OneDrive files that were never downloaded, and WIMBoot files. They are exported as the disk holds them, zeros where content is missing, and marked `placeholder`.
@@ -322,7 +322,8 @@ OUTDIR/
 │                         with -D, 01_allocated/ and 02_deleted/ are deleted once the image is verified
 ├── debug/                with -v: trace.log, environment.txt, timings.tsv
 └── 03_filesystem/
-    ├── metadata.tsv      one row per file, stream and folder: status, hashes, sizes, all timestamps, flags, security ID
+    ├── metadata.tsv      one row per file, stream and folder: status, hashes, sizes, all timestamps, flags, security ID,
+    │                     and for deleted files units_reused (data units allocated again since, such as 4/8)
     ├── istat.txt         full istat output for every file and folder
     ├── fls.txt           every entry with its metadata address
     ├── export_errors.tsv icat read errors and write errors, if any
@@ -344,6 +345,8 @@ In `metadata.tsv`, `status` is one of:
 - `linked`: another name of a file already exported (an NTFS hard link, the same MFT entry under several names); it is a hard link to that copy, named in the `hardlink_of` column
 - `decompressed`: a WOF-compressed file, decompressed from its `:WofCompressedData` stream; `sha256_image` is the hash of the decompressed data as it left the decompressor, and the copy matches it
 - `decompress-error`: a WOF-compressed file whose stream could not all be read or decompressed, usually a deleted file whose clusters were reused; the parts that could not are zeros, details in `export_errors.tsv`
+- `overwritten`: a deleted file whose every data unit (cluster on NTFS, sector on FAT and exFAT) is allocated again, to a file or structure that came later; the copy holds that later data, not the deleted file's. `units_reused` gives the count, such as `8/8`
+- `partly-overwritten`: a deleted file some of whose data units are allocated again; those parts of the copy hold later data, and `units_reused` says how many, such as `4/8`
 - `placeholder`: the file's content is not in this volume (a OneDrive file that was never downloaded, a WIMBoot file, or a WOF-compressed file whose `:WofCompressedData` stream is gone); the copy holds zeros where content is missing, and `export_errors.tsv` says which kind it is
 - `folder`, or `not exported: <reason>`
 
@@ -374,6 +377,10 @@ sha256sum -c manifest.sha256.sha256 && sha256sum -c manifest.sha256
 In region mode, if the region holds no data but bulk_extractor (or the `-X` filter) still reports features with offsets inside it, `REPORT.txt` warns that those offsets are wrong. bulk_extractor sometimes places items nested in other data at the wrong offset, so do not rely on them.
 
 `00_extracted/` is not carved output. It holds the free clusters, slack or region the carvers read, which is a copy of part of the image. `REPORT.txt` records its SHA-256 and the exact `blkls` or `dd` command to rebuild it, so it can be deleted with `-D` (or by hand) and recreated later if needed. It is not included in `manifest.sha256`.
+
+## Tests
+
+`tests/make_test_disk.py OUTDIR` builds a 96 MiB disk image whose test cases have known answers, without root: deleted NTFS files whose clusters are intact, reused or half reused, an EFS-flagged file, a FAT volume with data in its volume slack, and an NTFS volume left with only its backup boot sector. `tests/check_test_disk.py OUTDIR` runs `carve_all_win.py` on it and checks each case. The generator needs `sfdisk`, `mkntfs` and `ntfscp` (`ntfs-3g`), `mkfs.fat` and `mcopy` (`dosfstools`, `mtools`), and sleuthkit.
 
 ## Requirements
 
