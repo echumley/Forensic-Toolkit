@@ -4,13 +4,14 @@ Runs several file carvers over a raw disk image in one pass, or exports a volume
 
 | Script | Target | Status |
 |---|---|---|
-| `carve_all_win.sh` | Windows disks (NTFS) | Ready |
+| `carve_all_win.py` | Windows disks (NTFS) | Ready |
+| `carve_all_win.sh` | Windows disks (NTFS) | Superseded by `carve_all_win.py`; kept for comparison until the Python version has replaced it in casework |
 | `carve_all_linux.sh` | Linux disks (ext4, XFS, Btrfs, ZFS) | In progress |
 | `carve_all_macos.sh` | macOS disks (APFS, HFS+) | In progress |
 
 ## How it works
 
-`carve_all_win.sh` has two carving modes and an export mode, and an all mode (`-A`) that runs them over the whole disk in one command.
+`carve_all_win.py` has two carving modes and an export mode, and an all mode (`-A`) that runs them over the whole disk in one command.
 
 **All mode** (`-A`) is the one to use for a whole disk. It reads the partition table with `mmls` and runs one step for each target, each in its own numbered folder: carving steps under `OUTDIR/carved/`, file exports under `OUTDIR/extracted/`.
 
@@ -53,9 +54,9 @@ With `-A`, `-o` names the folder that gets `carved/`, `extracted/` and the run f
 
 **Region mode** (`-r <start>:<count>`) carves a sector range that has no filesystem, such as an "Unallocated" row in `mmls` output:
 
-1. Copies that range out with `dd`.
+1. Copies that range out of the image.
 2. Builds an entropy map in 256 MiB chunks, marking each chunk as zero, fill (one repeated byte, such as `0x01`), sparse (mostly one value but with some data), data or high-entropy. If the range holds no data at all (only zero or fill chunks), carving is skipped (`-F` overrides). Low entropy alone does not count as empty, because a large chunk can hold tens of KiB of data and still score under 0.01 bits per byte.
-3. Looks for leftover boot sectors, which can reveal deleted or hidden partitions.
+3. Looks for leftover boot sectors (0x55AA at byte 510 of a sector), which can reveal deleted or hidden partitions.
 4. Carves the range with foremost, PhotoRec and scalpel.
 5. Runs bulk_extractor on the range, or with `-X` filters an earlier whole-image bulk_extractor run down to it.
 
@@ -177,32 +178,34 @@ The record is `metadata.tsv`, `istat.txt` and the exported, hash-verified `$MFT`
 | PhotoRec | Several hundred file formats, including KeePass databases |
 | scalpel | Custom signatures: KeePass databases (`.kdbx`, `.kdb`), OpenSSH, RSA, PKCS#8 and PGP private keys, and BitLocker volume headers |
 | bulk_extractor | Email addresses, URLs, domains, GPS and EXIF data, and NTFS MFT, index and `$LogFile` records |
-| sigfind | Boot sectors (NTFS, exFAT, FAT, BitLocker), each listed with its image sector |
+| carve_all_win.py itself | Boot sectors (NTFS, exFAT, FAT, BitLocker), each listed with its image sector |
+
+The code is in `carvekit/`, next to `carve_all_win.py`: `export.py` (export mode), `carving.py` (volume and region modes), `extimage.py` (`-I`), `allmode.py` (`-A`), `report.py`, `wof.py` (the WOF decoder), `tsk.py` (sleuthkit), `step.py` and `cli.py`. Keep the folder next to the script when copying it.
 
 ## Usage
 
 ```bash
 # Everything: carve and export every partition and unallocated range, with file slack,
 # export images and debug output
-./carve_all_win.sh -i evidence.raw -o case/exports -A -S -I -v -e <sha256>
+./carve_all_win.py -i evidence.raw -o case/exports -A -S -I -v -e <sha256>
 
 # Free space in the largest NTFS volume, including file slack
-./carve_all_win.sh -i evidence.raw -o out/c_unalloc -e <sha256> -S
+./carve_all_win.py -i evidence.raw -o out/c_unalloc -e <sha256> -S
 
 # Free space in a particular NTFS volume, skipping bulk_extractor
-./carve_all_win.sh -i evidence.raw -o out/vol2_unalloc -p <start sector> -B -e <sha256>
+./carve_all_win.py -i evidence.raw -o out/vol2_unalloc -p <start sector> -B -e <sha256>
 
 # Disk space outside any partition (start and count from mmls), reusing
 # the bulk_extractor output from the first run
-./carve_all_win.sh -i evidence.raw -o out/gap -r <start>:<count> \
+./carve_all_win.py -i evidence.raw -o out/gap -r <start>:<count> \
     -X out/c_unalloc/04_bulk_extractor -e <sha256>
 
 # Allocated and deleted files of a volume, verified, with their metadata and a timeline
-./carve_all_win.sh -i evidence.raw -o out/c_files -E -p <start sector> -j 8 -e <sha256>
+./carve_all_win.py -i evidence.raw -o out/c_files -E -p <start sector> -j 8 -e <sha256>
 
 # The same, packed into a verified ext4 image with the original times, mounted read-only;
 # -D deletes the exported folders once the image is verified
-./carve_all_win.sh -i evidence.raw -o out/c_files -E -I -D -p <start sector> -e <sha256>
+./carve_all_win.py -i evidence.raw -o out/c_files -E -I -D -p <start sector> -e <sha256>
 ```
 
 Run `mmls <image>` first to find partition starts and unallocated ranges, and `fsstat -o <start> <image>` to check what filesystem a partition holds.
@@ -234,12 +237,12 @@ Run `mmls <image>` first to find partition starts and unallocated ranges, and `f
 
 | File | Contents |
 |---|---|
-| `trace.log` | Every command the script ran, with its arguments, a microsecond timestamp, and the function and line it came from (bash `set -x`). Export mode's per-file workers are not traced, since that would be millions of lines; their results are in `metadata.tsv`. |
-| `environment.txt` | Command line, script hash, OS, kernel, bash, awk, perl and python3 versions, package versions, where each tool was found, CPUs, memory, limits, locale, the filesystems holding the image and the output (with free space and the longest file name allowed), and `mmls` of the image |
+| `trace.log` | Every command the run started, export workers included, with its arguments, a microsecond timestamp, the process it ran in, its exit status and how long it took |
+| `environment.txt` | Command line, script version, OS, kernel, Python version, package versions, where each tool was found, CPUs, memory, limits, locale, the filesystems holding the image and the output (with free space and the longest file name allowed), and `mmls` of the image |
 | `timings.tsv` | Seconds spent in each step |
 | `foremost.out`, `photorec.out`, `scalpel.out`, `bulk_extractor.out` | Each tool's console output, which is otherwise discarded |
 
-`carve.log` also gets a `DEBUG` line for each step's duration, and one for any command that fails, with its exit status and line number. `debug/` is not in `manifest.sha256`, because the trace keeps growing until the script exits. The trace stays small in the carving modes. In export mode it grows by a few lines per folder, so expect tens of MB for a full Windows volume.
+`carve.log` also gets a `DEBUG` line for each step's duration, and one for any command that fails, with its exit status. `debug/` is not in `manifest.sha256`, because the trace keeps growing until the run ends. The trace stays small in the carving modes. In export mode it has a few lines per file (`istat` and `icat`), so expect about 100 MB for a full Windows volume.
 
 An `-A` run builds `review_bundle.tar.gz` itself. For single runs, this builds the same bundle (reports, logs, metadata and `debug/`, without the recovered files) from one or more output directories:
 
@@ -247,7 +250,7 @@ An `-A` run builds `review_bundle.tar.gz` itself. For single runs, this builds t
 cd <parent of the output directories>
 find <outdir> [<outdir> ...] \( -path '*/01_allocated' -o -path '*/02_deleted' \) -prune -o -type f \( -path '*/debug/*' -o -name REPORT.txt -o -name carve.log \
     -o -name 'manifest.sha256*' -o -name duplicates.txt -o -name entropy_map.tsv -o -name audit.txt \
-    -o -name photorec.log -o -path '*/05_sigfind/*' -o -name INCOMPLETE -o -name scalpel_custom.conf \
+    -o -name photorec.log -o -path '*/05_boot_sectors/*' -o -name INCOMPLETE -o -name scalpel_custom.conf \
     -o -path '*/03_filesystem/metadata.tsv' -o -path '*/03_filesystem/fsstat.txt' \
     -o -path '*/03_filesystem/*errors*' -o -path '*/03_filesystem/shortened_names.tsv' \) -print0 \
   | tar --null -T - -czf review_bundle.tar.gz
@@ -301,7 +304,7 @@ OUTDIR/
 ├── 02_photorec/
 ├── 03_scalpel/
 ├── 04_bulk_extractor/
-├── 05_sigfind/           region mode: boot_sectors.tsv
+├── 05_boot_sectors/     region mode: boot_sectors.tsv
 └── debug/                with -v: trace.log, environment.txt, timings.tsv, tool output
 ```
 
@@ -341,7 +344,6 @@ In `metadata.tsv`, `status` is one of:
 - `linked`: another name of a file already exported (an NTFS hard link, the same MFT entry under several names); it is a hard link to that copy, named in the `hardlink_of` column
 - `decompressed`: a WOF-compressed file, decompressed from its `:WofCompressedData` stream; `sha256_image` is the hash of the decompressed data as it left the decompressor, and the copy matches it
 - `decompress-error`: a WOF-compressed file whose stream could not all be read or decompressed, usually a deleted file whose clusters were reused; the parts that could not are zeros, details in `export_errors.tsv`
-- `not-decompressed`: a WOF-compressed file exported without `python3`; the copy holds zeros, and the data is in the `:WofCompressedData` file next to it
 - `placeholder`: the file's content is not in this volume (a OneDrive file that was never downloaded, a WIMBoot file, or a WOF-compressed file whose `:WofCompressedData` stream is gone); the copy holds zeros where content is missing, and `export_errors.tsv` says which kind it is
 - `folder`, or `not exported: <reason>`
 
@@ -349,13 +351,13 @@ In `metadata.tsv`, `status` is one of:
 
 Windows can compress files with the Windows Overlay Filter (WOF): CompactOS, `compact /exe`, and Microsoft Store and Edge installs. Such a file's own data stream is empty and sparse; its data is in an alternate data stream, `:WofCompressedData`, compressed in chunks with XPRESS (4, 8 or 16 KiB chunks) or LZX (32 KiB), as its reparse point states. sleuthkit does not decompress it, so `icat` gives zeros of the file's size. On one Windows 11 test disk that was over 6,000 files and 5 GB, many of them in the user's AppData.
 
-Export mode finds these files (a file with a `:WofCompressedData` stream), reads the algorithm from the reparse point, and decompresses the stream with a decoder built into the script, run with `python3`. Each chunk is decompressed on its own; one that cannot be (for a deleted file, its clusters were often reused) becomes zeros, and the file is marked `decompress-error`. The `:WofCompressedData` stream is also exported next to the file, as found on disk. The decoder was checked against wimlib's output for every algorithm, and against the Authenticode signatures and PE checksums of the decompressed Windows binaries.
+Export mode finds these files (a file with a `:WofCompressedData` stream), reads the algorithm from the reparse point, and decompresses the stream with the decoder in `carvekit/wof.py`, in the export workers. Each chunk is decompressed on its own; one that cannot be (for a deleted file, its clusters were often reused) becomes zeros, and the file is marked `decompress-error`. The `:WofCompressedData` stream is also exported next to the file, as found on disk. The decoder was checked against wimlib's output for every algorithm, and against the Authenticode signatures and PE checksums of the decompressed Windows binaries.
 
 ### Stored once
 
 Windows keeps many files under several names, such as the same DLL in `Windows\WinSxS` and `Windows\System32` (NTFS hard links: one MFT entry, several names). Export mode reads such a file from the image once, and makes its other names hard links to that copy, as on the original disk. On a typical Windows 11 C: volume that is about 40,000 names and 10 GB not written twice. Every name still has its own row in `metadata.tsv`, and the copy's `user.forensic.other_names` attribute lists them all. `export.img` keeps the hard links.
 
-Files that foremost, PhotoRec and scalpel carve more than once are stored once too: after carving, each file whose SHA-256 matches an earlier one, and whose bytes `cmp` confirms, is replaced by a hard link to it. Every carver's name and `audit.txt` entry stay, and `duplicates.txt` lists the groups. With `-A` this also runs across steps, and links a carved file to an identical exported file where there is one, such as a deleted file found both ways. Exported files are never replaced, since each carries its own times and extended attributes; a carved file linked to one shows that file's times and attributes. Hard links need the whole output on one filesystem; where they cannot be made, the copies are kept.
+Files that foremost, PhotoRec and scalpel carve more than once are stored once too: after carving, each file whose SHA-256 matches an earlier one, and whose bytes are confirmed identical, is replaced by a hard link to it. Every carver's name and `audit.txt` entry stay, and `duplicates.txt` lists the groups. With `-A` this also runs across steps, and links a carved file to an identical exported file where there is one, such as a deleted file found both ways. Exported files are never replaced, since each carries its own times and extended attributes; a carved file linked to one shows that file's times and attributes. Hard links need the whole output on one filesystem; where they cannot be made, the copies are kept.
 
 When two entries have the same path, such as two deleted copies of a file, the second is exported with `~<address>` before its extension.
 
@@ -375,10 +377,10 @@ In region mode, if the region holds no data but bulk_extractor (or the `-X` filt
 
 ## Requirements
 
-Debian or Ubuntu. Install with `sudo apt install <package>`.
+Debian or Ubuntu, with Python 3.10 or later (Ubuntu 22.04 and Debian 12 have it). Only Python's standard library is used. Install the tools with `sudo apt install <package>`.
 
-- Carving modes: `sleuthkit`, `foremost`, `testdisk` (for PhotoRec), `coreutils`. Optional: `scalpel`, `bulk-extractor`, `ent` (for the entropy map).
-- Export mode: `sleuthkit` (which brings `perl`, used for extended attributes) and `coreutils`. Optional: `python3` (to decompress WOF-compressed files; installed on every Debian and Ubuntu system) and `util-linux` (for `fallocate`, to store large zero-filled files sparse).
+- Carving modes: `sleuthkit`, `foremost`, `testdisk` (for PhotoRec). Optional: `scalpel`, `bulk-extractor`, `ent` (for the entropy map).
+- Export mode: `sleuthkit`. Optional: `util-linux` (for `fallocate`, to store large zero-filled files sparse).
 - Export image (`-I`): also `e2fsprogs`, installed on every Debian and Ubuntu system, and `udisks2` to mount the image, which desktop installs include.
 - To view extended attributes: `attr` (for `getfattr`).
 
@@ -387,7 +389,7 @@ Debian or Ubuntu. Install with `sudo apt install <package>`.
 - **Run as your normal user, not with sudo.** Root cannot read an affuse mount made by a normal user unless it was mounted with `-o allow_root`.
 - **scalpel runs only on x86_64.** The Debian/Ubuntu ARM64 build exits without carving anything, so on ARM the script skips it and says so in the log and report. PhotoRec still finds KeePass databases there.
 - **Make sure there is enough disk space.** Volume mode copies all of the volume's free space into `00_extracted/` while it carves (`-D` or `-A` remove it afterwards), and export mode copies every file on the volume, so `OUTDIR` needs room for them. Export mode warns if there is less free space than the size of the volume. Large exported files with long runs of zeros, such as `$UsnJrnl:$J`, are stored sparse. With `-I`, the image needs about as much space again as the export, until `-D` removes the exported folders; the script checks before building it and keeps the folders only if there is not enough room.
-- **Export mode starts one `icat` and one `istat` per file.** In testing that took 15 to 30 ms per file with `-j 4`, depending on the disks: a Windows 11 volume with 246,000 entries took just under two hours. Raise `-j` on machines with more cores.
+- **Export mode starts one `icat` and one `istat` per file**, in `-j` worker processes. Raise `-j` on machines with more cores.
 - **Long file names are shortened to fit the output filesystem.** NTFS allows 255 characters, which can be more than the 255 bytes Linux allows, and an eCryptfs-encrypted home folder allows only 143 bytes. Such names end in `~L<n>` and are listed in `03_filesystem/shortened_names.tsv`. Put the output on a plain ext4, XFS or btrfs disk to keep them whole where possible.
 - **Alternate data streams are exported as `<file>:<stream>`.** Windows does not allow `:` in file names, so move exports to Windows inside an archive, or as the `-I` image.
 - **Carved files have no names or timestamps.** If a region turns out to hold a filesystem, export its files with export mode (`-E -p <start>`) before or alongside carving.
