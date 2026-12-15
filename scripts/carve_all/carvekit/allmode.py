@@ -9,8 +9,7 @@ import tarfile
 import time
 
 from . import VERSION
-from .common import (ENC, ERRS, LOG, PIPE, STDOUT, close_trace, dec, die, enc, human, parse_sum_line, popen,
-                     read_tsv, run, sha256_file, size, sum_line, ts, write_text)
+from .common import (ENC, ERRS, LOG, PIPE, STDOUT, close_trace, dec, die, enc, human, parse_sum_line, popen, read_tsv, run, sha256_file, sum_line, ts, write_text)
 from .report import examiner
 from .step import CARVE_FS, carved_files, hash_image_after, hash_image_before, link_identical, output_files, timed
 
@@ -23,7 +22,7 @@ def plan_all(r):
     """Reads the partition table: free space to carve (carve_vols), raw ranges to carve (regions) and
     filesystems to export (exports), each (start, sectors, description)."""
     r.carve_vols, r.regions, r.exports, r.known_fs, r.layout, r.found_fs = [], [], [], [], [], []
-    r.image_sectors = size(r.image) // r.sector
+    r.image_sectors = r.media.size // r.sector
     r.beyond = []   # (what, first sector, last sector) the partition table places past the image's end
     rows = [(p.slot, p.start, p.length, p.desc) for p in r.disk.mmls() if p.length > 0]
     if not rows:   # no partition table: the image is one volume, or raw space
@@ -464,11 +463,13 @@ def write_all_report(r):
          f"Date (UTC)        : {ts()}, run took {dur // 3600} h {dur % 3600 // 60} min",
          f"Script            : carve_all_win.py {VERSION}",
          f"Examiner          : {examiner()}",
-         f"Image             : {r.image} ({human(size(r.image))})",
+         f"Image             : {r.image}",
+         f"Image format      : {r.media.describe()}, {r.media.size} bytes of data ({human(r.media.size)})",
          f"Sector size       : {r.sector} bytes",
          f"Image SHA-256     : {r.pre_sha}",
          f"Expected hash     : {r.expect_result}",
          f"Integrity         : {r.integrity}",
+         *([f"Stored hash       : {r.stored_result}"] if r.stored_result else []),
          "                    (hashed before the first step and after the last; the steps rely on these)",
          f"Carved output     : {r.all_root}/carved/",
          f"Extracted files   : {r.all_root}/extracted/",

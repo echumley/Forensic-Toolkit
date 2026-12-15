@@ -61,15 +61,12 @@ def extract_region(r):
     if avail <= r.r_len:
         die(f"Not enough free space: the region needs {r.r_len} bytes, {avail} are available.")
     LOG.info(f"Extracting the region ({r.r_len} bytes from byte {r.r_base}).")
-    left = r.r_len
-    with open(r.image, "rb") as src, open(r.target, "wb") as dst:
-        src.seek(r.r_base)
-        while left:
-            b = src.read(min(8 * BUF, left))
-            if not b:
-                break
-            dst.write(b)
-            left -= len(b)
+    try:
+        with open(r.target, "wb") as dst:
+            for b in r.media.chunks(r.r_base, r.r_len):
+                dst.write(b)
+    except OSError as e:
+        die(f"Could not copy the region out of the image: {e}")
     got = size(r.target)
     if got != r.r_len:
         die(f"Extracted {got} bytes, expected {r.r_len}.")

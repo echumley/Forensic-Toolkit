@@ -1,13 +1,14 @@
 """One step (volume, region or export mode): from the image hash to the manifest and report."""
 
 import filecmp
+import hashlib
 import os
 import re
 import shutil
 import time
 
 from . import carving, export, extimage, report
-from .common import (ENC, ERRS, HASH_NAMES, LOG, die, hash_file, enc, parse_sum_line, run, sha256_file, size, sum_line, ts, write_text)
+from .common import (ENC, ERRS, HASH_NAMES, LOG, die, enc, parse_sum_line, run, sha256_file, size, sum_line, ts, write_text)
 
 CARVE_FS = ("ntfs", "fat12", "fat16", "fat32", "exfat")
 
@@ -26,6 +27,18 @@ def timed(r, name, fn, *a):
 
 # ---------------------------------------------------------------- evidence hashing
 
+def hash_media(r, algos):
+    """{algorithm: hex digest} of the disk's data (not of an E01 or other container), in one read."""
+    hs = {a: hashlib.new(a) for a in algos}
+    try:
+        for b in r.media.chunks():
+            for h in hs.values():
+                h.update(b)
+    except OSError as e:
+        die(f"Could not read the image to hash it: {e}")
+    return {a: h.hexdigest() for a, h in hs.items()}
+
+
 def hash_image_before(r):
     if r.parent_sha:
         if not re.fullmatch(r"[0-9a-f]{64}", r.parent_sha):
@@ -37,9 +50,17 @@ def hash_image_before(r):
         return
     LOG.info("Hashing the image before the run.")
     algo = r.expected_algo if r.expected else "sha256"
-    hashes = hash_file(r.image, {"sha256", algo})
+    hashes = hash_media(r, {"sha256", algo} | set(r.media.stored))
     r.pre_sha = hashes["sha256"]
     LOG.info(f"SHA-256 {r.pre_sha}")
+    # An E01 stores the hash of the data it was made from: checking it is what ewfverify does.
+    for a, stored in sorted(r.media.stored.items()):
+        if hashes[a] != stored:
+            die(f"The image's data does not match the {HASH_NAMES[a]} stored in it ({stored}; the data's is "
+                f"{hashes[a]}): the image is damaged or has been altered.", 2)
+    if r.media.stored:
+        r.stored_result = "; ".join(f"{HASH_NAMES[a]} {v}: match" for a, v in sorted(r.media.stored.items()))
+        LOG.info(f"Matches the hash stored in the image ({r.stored_result}).")
     r.expect_result = "not provided"
     if r.expected:
         name = HASH_NAMES[algo]
@@ -58,7 +79,7 @@ def hash_image_after(r):
                        f"../../{r.parent_run or 'carve_all_run_*'}/REPORT.txt")
         return
     LOG.info("Hashing the image after the run.")
-    r.post_sha = sha256_file(r.image)
+    r.post_sha = hash_media(r, {"sha256"})["sha256"]
     if r.pre_sha == r.post_sha:
         r.integrity_ok = True
         r.integrity = f"verified, image unchanged ({r.post_sha})"

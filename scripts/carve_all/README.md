@@ -212,7 +212,7 @@ Run `mmls <image>` first to find partition starts and unallocated ranges, and `f
 
 | Option | Meaning |
 |---|---|
-| `-i IMAGE` | Evidence image: raw/dd, or an affuse `.raw` view (required) |
+| `-i IMAGE` | Evidence image (required): a raw (dd) image, the first file of a split raw image (`.001`) or of an E01 (EnCase) image, or an AFF, VMDK or VHD image; anything sleuthkit reads. No need to join segments or mount the image first |
 | `-o OUTDIR` | Output directory. It must be empty or not exist yet. Default: `./carve_<image>_<UTC timestamp>`, or `./export_<image>_<UTC timestamp>` with `-E`. With `-A`: the folder for `carved/`, `extracted/` and the run folder, which may hold other things |
 | `-e HASH` | Expected hash of the image: its SHA-256, or the MD5 or SHA-1 an acquisition log gives (the length tells which). The image is still read once |
 | `-p OFFSET` | Volume and export modes: start sector of the volume. Volume mode accepts NTFS, FAT and exFAT |
@@ -258,7 +258,11 @@ find <outdir> [<outdir> ...] \( -path '*/01_allocated' -o -path '*/02_deleted' \
 
 The bundle still holds case data: file names, paths, user names and URLs from `metadata.tsv`, `fls.txt` and the timeline. Share it accordingly.
 
-Exit status: `0` success, `1` error (or, in export mode, an exported file that could not be written or does not match the image data), `2` the image's hash did not match, `130` interrupted.
+Exit status: `0` success, `1` error (or, in export mode, an exported file that could not be written or does not match the image data), `2` the image's hash did not match (`-e`, or the hash stored in an E01, or it changed during the run), `130` interrupted.
+
+### Image formats
+
+sleuthkit reads the image, so any format it supports works as `-i`: raw, split raw, E01 (with its `.E02`... segments, found from the first), AFF, VMDK and VHD. Where the script reads the image itself, to hash it and to copy a region out, it reads the disk's data through sleuthkit's `img_cat`, so every hash is of the disk, the same as for a raw image of it, and not of the container: an E01 and a raw image of the same disk give the same SHA-256 and the same results. An E01 stores the MD5 (and sometimes the SHA-1) of the data it was made from; the script checks it in the same read as its own hash, as `ewfverify` would, and stops with exit status 2 if it does not match. `REPORT.txt` gives the image format and the stored hash's result, and the rebuild command for a region uses `img_cat` when the image is not a single raw file.
 
 ## Output
 

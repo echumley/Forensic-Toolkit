@@ -9,9 +9,8 @@ import signal
 import sys
 
 from . import VERSION, allmode, step
-from .common import (HASH_BY_LENGTH, ERRS, LOG, PIPE, STDOUT, Fatal, dec, die, have, run, set_trace, size, stamp, tool_version, ts,
-                     vnum, write_text)
-from .tsk import Disk
+from .common import (HASH_BY_LENGTH, ERRS, LOG, PIPE, STDOUT, Fatal, dec, die, have, run, set_trace, stamp, tool_version, ts, vnum, write_text)
+from .tsk import Disk, Media
 
 USAGE = """\
 NAME
@@ -97,7 +96,11 @@ DESCRIPTION
   another user unless it was mounted with -o allow_root.
 
 OPTIONS
-  -i IMAGE        evidence image (raw/dd, or an affuse .raw view); required
+  -i IMAGE        evidence image; required. A raw (dd) image, the first file of
+                  a split raw image (.001) or of an E01 (EnCase) image, or an AFF,
+                  VMDK or VHD image: anything sleuthkit reads. Hashes are of the
+                  disk's data, not of the files holding it, and an E01's stored
+                  MD5 or SHA-1 is checked against the data before the run
   -o OUTDIR       output directory, which must be empty or absent
                   (default: ./carve_<image>_<UTC timestamp>, or
                   ./export_<image>_<UTC timestamp> with -E). With -A, the
@@ -144,7 +147,8 @@ EXIT STATUS
   1    usage error, missing tool or failed step, or (export mode) an
        exported file that could not be written or does not match the
        image data
-  2    image hash mismatch (against -e, or changed during the run)
+  2    image hash mismatch (against -e, against the hash stored in an E01, or
+       changed during the run)
   130  interrupted
 
 EXAMPLES
@@ -164,7 +168,8 @@ EXAMPLES
     carve_all_win.py -i evidence.raw -o files_c -E -p 1050624 -e <sha256>
 
 REQUIREMENTS
-  Python 3.10 or later, sleuthkit, foremost, testdisk (photorec)
+  Python 3.10 or later, sleuthkit (built with libewf for E01 images, as
+  Debian's and Ubuntu's are), foremost, testdisk (photorec)
   Export mode needs only Python and sleuthkit; -I adds e2fsprogs, and
   udisksctl (udisks2) to mount the image.
   Optional: scalpel, bulk-extractor, ent (entropy map), mactime
@@ -199,6 +204,8 @@ class Run:
         self.arch = platform.machine()
         self.scalpel_note = self.nodata = ""
         self.skipped = []
+        self.media = None
+        self.stored_result = ""
         self.beyond = []
         self.image_sectors = 0
         self.output_warnings = []
@@ -291,6 +298,11 @@ def validate(r):
     if r.expected and not (re.fullmatch(r"[0-9a-f]+", r.expected) and len(r.expected) in HASH_BY_LENGTH):
         die("-e must be a SHA-256 (64 hex digits), SHA-1 (40) or MD5 (32).")
     r.expected_algo = HASH_BY_LENGTH.get(len(r.expected), "sha256")
+    if have("img_stat"):
+        try:
+            r.media = Media(os.path.realpath(r.image), r.sector)
+        except ValueError as e:
+            die(f"{e}. Give the first file of a split or E01 image, and check -b.")
 
     r.mode = "export" if r.do_export else "volume"
     if r.do_all:
@@ -311,7 +323,7 @@ def validate(r):
         if r.r_count <= 0:
             die("-r sector count must be greater than 0.")
         r.r_base, r.r_len = r.r_start * r.sector, r.r_count * r.sector
-        if r.r_base + r.r_len > size(r.image):
+        if r.r_base + r.r_len > r.media.size:
             die("Region runs past the end of the image.")
         if r.be_existing and not os.path.isdir(r.be_existing):
             die(f"-X directory not found: {r.be_existing}")
@@ -329,6 +341,8 @@ def validate(r):
 
 
 def check_requirements(r):
+    if not have("img_stat") or r.media is None:
+        die("Missing required tools: img_stat, img_cat (sleuthkit). Package names are in parentheses.")
     need = {
         "volume": ["foremost", "photorec", "mmls", "fsstat", "blkls", "blkcalc"],
         "region": ["foremost", "photorec"],
@@ -516,7 +530,7 @@ def print_header(r):
     LOG.echo(f"  Version  : carve_all_win.py {VERSION}")
     LOG.echo(f"  Mode     : {r.mode}")
     LOG.echo(f"  Examiner : {examiner()}")
-    LOG.echo(f"  Image    : {r.image} ({size(r.image)} bytes)")
+    LOG.echo(f"  Image    : {r.image} ({r.media.describe()}, {r.media.size} bytes of data)")
     LOG.echo(f"  Sector   : {r.sector} bytes")
     LOG.echo(f"  Machine  : {r.arch}")
     LOG.echo(f"  Output   : {r.outbase}")

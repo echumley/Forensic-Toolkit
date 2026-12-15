@@ -1,12 +1,84 @@
 """The Sleuth Kit, run as commands: partition tables and filesystems."""
 
+import os
 import re
 from collections import namedtuple
 
-from .common import output
+from .common import DEVNULL, PIPE, output, popen
 
 Part = namedtuple("Part", "slot start end length desc")
 _MMLS_ROW = re.compile(r"^\s*\d+:\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s*(.*)$")
+
+
+class Media:
+    """The disk's data, whatever holds it: a raw image file, split raw segments (.001, .002, ...), E01
+    (EnCase, with its segments), AFF, VMDK or VHD. sleuthkit reads them all; img_cat gives the data
+    itself, so hashes are of the disk, not of its container. A single raw file is read directly."""
+
+    def __init__(self, image, sector):
+        self.image, self.sector = image, sector
+        info = output(["img_stat", "-b", str(sector), image])
+        self.format = output(["img_stat", "-t", image]).strip() or "unknown"
+        m = re.search(r"^Size (?:of data )?in bytes:\s*(\d+)", info, re.M)
+        if not m:
+            raise ValueError(f"sleuthkit cannot read {image} as a disk image")
+        self.size = int(m.group(1))
+        self.stored = {}   # hashes stored in the image, such as an E01's MD5
+        for algo, name in (("md5", "MD5"), ("sha1", "SHA1")):
+            m = re.search(rf"^{name} hash of data:\s*([0-9a-fA-F]+)", info, re.M)
+            if m:
+                self.stored[algo] = m.group(1).lower()
+
+        self.direct = self.format == "raw" and os.path.getsize(image) == self.size
+
+    def describe(self):
+        return "raw image file" if self.direct else {
+            "raw": "split raw image (segments read as one)", "ewf": "Expert Witness (E01) image",
+        }.get(self.format, f"{self.format} image")
+
+    def chunks(self, start=0, length=None, bufsize=8 << 20):
+        """The disk's bytes [start, start + length), in pieces; start and length in whole sectors unless
+        the image is read directly."""
+        if length is None:
+            length = self.size - start
+        if self.direct:
+            with open(self.image, "rb") as f:
+                f.seek(start)
+                while length > 0:
+                    b = f.read(min(bufsize, length))
+                    if not b:
+                        return
+                    length -= len(b)
+                    yield b
+            return
+        if start % self.sector or length % self.sector:
+            raise ValueError("reads of a container image must be whole sectors")
+        cmd = ["img_cat", "-b", str(self.sector)]
+        if start:
+            cmd += ["-s", str(start // self.sector)]
+        if length:
+            cmd += ["-e", str((start + length) // self.sector - 1)]
+        p = popen(cmd + [self.image], stdout=PIPE, stderr=DEVNULL)
+        try:
+            while True:
+                b = p.stdout.read(bufsize)
+                if not b:
+                    break
+                yield b
+        finally:
+            p.stdout.close()
+            rc = p.wait()
+        if rc:
+            raise OSError(f"img_cat exited with status {rc}")
+
+    def copy_cmd(self, start, length, dest):
+        """A command that writes the disk's bytes [start, start + length) to dest, for reports."""
+        if self.direct:
+            return (f"dd if=\"{self.image}\" of={dest} bs=1M iflag=skip_bytes,count_bytes skip={start} "
+                    f"count={length}")
+        s = start // self.sector
+        return (f"img_cat -b {self.sector}{f' -s {s}' if s else ''} -e {(start + length) // self.sector - 1} "
+                f"\"{self.image}\" > {dest}")
 
 
 class Disk:

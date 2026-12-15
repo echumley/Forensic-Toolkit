@@ -344,8 +344,7 @@ def rebuild_commands(r):
         if r.do_slack:
             cmds.append(f"blkls -s -b {r.sector} -o {r.offset} \"{r.image}\" > slack.blkls")
         return cmds
-    return [f"dd if=\"{r.image}\" of={os.path.basename(r.target)} bs=1M iflag=skip_bytes,count_bytes "
-            f"skip={r.r_base} count={r.r_len}"]
+    return [r.media.copy_cmd(r.r_base, r.r_len, os.path.basename(r.target))]
 
 
 def write_report(r):
@@ -355,10 +354,13 @@ def write_report(r):
          f"Mode              : {r.mode}",
          f"Examiner          : {examiner()}",
          f"Image             : {r.image}",
+         f"Image format      : {r.media.describe()}, {r.media.size} bytes of data",
          f"Sector size       : {r.sector} bytes",
          f"Image SHA-256     : {r.pre_sha}",
          f"Expected hash     : {r.expect_result}",
          f"Integrity         : {r.integrity}"]
+    if r.stored_result:
+        L.append(f"Stored hash       : {r.stored_result}")
     if r.mode != "region":
         L.append(f"Volume            : sector {r.offset}, {r.fstype}, {r.cluster}-byte clusters")
     if r.mode == "volume":

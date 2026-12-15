@@ -11,8 +11,7 @@ import signal
 import tempfile
 
 from . import wof
-from .common import (BUF, DEVNULL, ENC, ERRS, LOG, PIPE, STDOUT, dec, enc, have, iso_ns, popen,
-                     read_tsv, run, set_trace, sha256_file, size, sum_line, free_bytes, write_text)
+from .common import (BUF, DEVNULL, ENC, ERRS, LOG, PIPE, STDOUT, dec, enc, have, iso_ns, popen, read_tsv, run, set_trace, sha256_file, sum_line, free_bytes, write_text)
 
 EXPORT_CHUNK = 200                 # worklist entries per worker job
 HOLE_MIN = 64 * 1024 * 1024        # sparsify written files from this size
@@ -476,7 +475,7 @@ def export_entries(cfg, idx, entries):
 
 def export_files(r):
     sectors = r.disk.partition_sectors(r.offset)
-    vol_bytes = sectors * r.sector if sectors else size(r.image) - r.offset * r.sector
+    vol_bytes = sectors * r.sector if sectors else r.media.size - r.offset * r.sector
     avail = free_bytes(r.outbase)
     if avail < vol_bytes:
         LOG.warn(f"Only {avail} bytes are free for a {vol_bytes}-byte volume. The export fails if its files do not fit.")
