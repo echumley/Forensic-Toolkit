@@ -8,6 +8,7 @@ and exits 1 if any fails.
 """
 
 import csv
+import glob
 import hashlib
 import json
 import os
@@ -71,7 +72,7 @@ def main():
           f"got {meta.get('efs.txt', {}).get('status')}")
     report = open(os.path.join(out, "REPORT.txt")).read()
     check("report counts the EFS-encrypted file", "EFS encrypted     : 1 file(s)" in report)
-    check("report counts the reused deleted files", "Deleted, reused   : 1 overwritten, 1 partly overwritten" in report)
+    check("report counts the reused deleted files", "Deleted, reused   : 1 overwritten, 1 partly overwritten (checked" in report)
 
     # -e with the MD5 or SHA-1 of an acquisition log (item 4).
     data = open(img, "rb").read()
@@ -82,6 +83,18 @@ def main():
         bad = ("0" if good[0] != "0" else "1") + good[1:]
         check(f"-e {algo}: a wrong hash exits 2",
               carve_all(["-i", img, "-r", "0:2048", "-B", "-C", "-e", bad], out + "_wrong", expect=2) == 2)
+
+    # A partition table that describes more than the image holds (item 13): the disk cut off at
+    # 30 MiB, partway through the FAT partition.
+    cut = os.path.join(runs, "truncated.img")
+    with open(img, "rb") as src, open(cut, "wb") as dst:
+        dst.write(src.read(30 * 1024 * 1024))
+    out = os.path.join(runs, "all_truncated")
+    check("-A on a truncated image exits 0", carve_all(["-i", cut, "-A", "-B", "-C"], out) == 0)
+    report = open(glob.glob(os.path.join(out, "carve_all_run_*", "REPORT.txt"))[0]).read()
+    check("its report names what lies past the end", "Past the image    :" in report and "SLACK: sectors 61440-67583" in report,
+          "no 'Past the image' line for SLACK 61440-67583")
+    os.remove(cut)
 
     print(f"\n{'all checks passed' if not failed else f'{failed} check(s) failed'}")
     sys.exit(1 if failed else 0)

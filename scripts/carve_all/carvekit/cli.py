@@ -199,6 +199,8 @@ class Run:
         self.arch = platform.machine()
         self.scalpel_note = self.nodata = ""
         self.skipped = []
+        self.beyond = []
+        self.image_sectors = 0
         self.output_warnings = []
         self.carve_failed = set()
         self.v = {}

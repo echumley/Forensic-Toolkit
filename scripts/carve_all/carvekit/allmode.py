@@ -23,10 +23,20 @@ def plan_all(r):
     """Reads the partition table: free space to carve (carve_vols), raw ranges to carve (regions) and
     filesystems to export (exports), each (start, sectors, description)."""
     r.carve_vols, r.regions, r.exports, r.known_fs, r.layout, r.found_fs = [], [], [], [], [], []
+    r.image_sectors = size(r.image) // r.sector
+    r.beyond = []   # (what, first sector, last sector) the partition table places past the image's end
     rows = [(p.slot, p.start, p.length, p.desc) for p in r.disk.mmls() if p.length > 0]
     if not rows:   # no partition table: the image is one volume, or raw space
-        rows = [("whole", 0, size(r.image) // r.sector, "whole image, no partition table")]
+        rows = [("whole", 0, r.image_sectors, "whole image, no partition table")]
     for slot, start, length, desc in rows:
+        # A partition table can describe more disk than the image holds: a truncated or partial
+        # acquisition, or a table copied from a larger disk. Only what the image holds is planned.
+        if start + length > r.image_sectors:
+            what = desc or ("unallocated space" if slot == "-------" else f"partition {slot}")
+            r.beyond.append((what, max(start, r.image_sectors), start + length - 1))
+            if start >= r.image_sectors:
+                continue
+            length = r.image_sectors - start
         if slot == "Meta":
             r.layout.append(("meta", start, length, desc, ""))
             continue
@@ -52,6 +62,10 @@ def plan_all(r):
             r.regions.append((start, length, f"{desc or 'partition'}, no filesystem"))
     # The largest volume first: its step runs bulk_extractor on the whole image.
     r.carve_vols.sort(key=lambda v: -v[1])
+    if r.beyond:
+        LOG.warn(f"The partition table describes sectors past the end of the image, which has {r.image_sectors} sectors: "
+                 + "; ".join(f"{w} {a}-{b}" for w, a, b in r.beyond)
+                 + ". The image may be truncated or incomplete; only the sectors it holds are processed.")
 
 
 def covered(r, sec):
@@ -294,6 +308,9 @@ def report_layout(r):
             L += ["", f"  Sectors {start}-{end}: {desc} (partition table structure)"]
             continue
         L.append("")
+        cut = [b for w, a, b in r.beyond if a == end + 1]
+        if cut:
+            L.append(f"  (The partition table gives this range up to sector {cut[0]}; the image ends at sector {end}.)")
         if kind == "part":
             L.append(f"  Sectors {start}-{end} ({human(length * r.sector)}): {desc}, {fs_or_none(r, start, fstype)}")
         else:
@@ -336,6 +353,11 @@ def report_findings(r):
          f"({human(sum(x[2] for x in un) * r.sector)})"]
     for _, start, length, desc, fstype in parts:
         L.append(f"                      - {desc} at sector {start}, {human(length * r.sector)}: {fs_or_none(r, start, fstype)}")
+    if r.beyond:
+        L.append(f"  Past the image    : the partition table describes sectors the image does not hold (it has "
+                 f"{r.image_sectors}); the image may be truncated or incomplete:")
+        for w, a, b in r.beyond:
+            L.append(f"                      - {w}: sectors {a}-{b}")
     if r.found_fs:
         L.append(f"  Hidden filesystems: {len(r.found_fs)} found in unallocated space, outside the partition table:")
         for fstart, flen, ftype, _, why in r.found_fs:

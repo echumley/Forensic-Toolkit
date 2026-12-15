@@ -103,7 +103,7 @@ def report_export(r):
     if r.n_decomp + r.n_decerr:
         L.append(f"WOF compressed    : {r.n_decomp} decompressed, {r.n_decerr} decompress errors")
     L.append(f"Deleted, reused   : {r.n_overwritten} overwritten, {r.n_partly} partly overwritten "
-             f"(data {r.reuse_note})")
+             f"({r.reuse_note})")
     if r.n_efs:
         L.append(f"EFS encrypted     : {r.n_efs} file(s) with NTFS's Encrypted flag: the copies are the ciphertext, "
                  "which needs the user's EFS key to read")
