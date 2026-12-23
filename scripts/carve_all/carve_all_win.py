@@ -3,7 +3,8 @@
 #
 # The work is done by the carvekit package next to this file.
 #
-# All supporting files/scripts can be found at https://
+# All supporting functions can be found at 
+# https://github.com/echumley/Forensic-Toolkit/tree/main/scripts/carve_all/carvekit.
 
 import os
 import sys
