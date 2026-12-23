@@ -1,4 +1,4 @@
-"""-I: the export packed into export.img (ext4) with every file's original times, verified through a mount."""
+# -I: the export packed into export.img (ext4) with every file's original times, verified through a mount.
 
 import os
 import re
@@ -17,8 +17,8 @@ class Clamp:
 
 
 def ext4_time(iso, clamp=None):
-    """(seconds, *_extra) of an ISO 8601 UTC time in ext4's encoding, or None. Times outside ext4's range
-    are clamped and counted in clamp.n."""
+    # (seconds, *_extra) of an ISO 8601 UTC time in ext4's encoding, or None. Times outside ext4's range
+    # are clamped and counted in clamp.n.
     p = iso_parts(iso)
     if p is None:
         return None
@@ -34,7 +34,7 @@ def ext4_time(iso, clamp=None):
 
 
 def targets(row):
-    """Paths in the image that carry a metadata.tsv row's metadata."""
+    # Paths in the image that carry a metadata.tsv row's metadata.
     if row["type"] not in ("file", "dir") or not row["export_path"]:
         return []
     p = [row["export_path"]]
@@ -44,20 +44,20 @@ def targets(row):
 
 
 def wanted(row):
-    """Field -> ISO time. FAT has no change time, so ctime falls back to modified."""
+    # Field -> ISO time. FAT has no change time, so ctime falls back to modified.
     return {"crtime": row["si_created"], "mtime": row["si_modified"], "atime": row["si_accessed"],
             "ctime": row["si_mft_modified"] or row["si_modified"]}
 
 
 def _debugfs_errors(text):
-    """debugfs's messages, without the version line every run prints."""
+    # debugfs's messages, without the version line every run prints.
     return [line for line in text.splitlines() if line and not re.match(r"^debugfs \d", line)]
 
 
 def stamp_times(img, rows, cmds):
-    """Maps every path in the image to its inode with one debugfs run per folder depth (folders are
-    addressed by inode, so no name is ever quoted), then sets each exported file's and folder's crtime,
-    mtime, atime and ctime in one debugfs run. Returns (stamped, not found, clamped, errors)."""
+    # Maps every path in the image to its inode with one debugfs run per folder depth (folders are
+    # addressed by inode, so no name is ever quoted), then sets each exported file's and folder's crtime,
+    # mtime, atime and ctime in one debugfs run. Returns (stamped, not found, clamped, errors).
     ino, errors = {}, []
     level = [(2, "")]
     while level:
@@ -112,7 +112,7 @@ def stamp_times(img, rows, cmds):
 
 
 def image_label(r):
-    """ext4 labels hold 16 bytes; the label names the mount point."""
+    # ext4 labels hold 16 bytes; the label names the mount point.
     return re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.basename(r.outbase))[:16]
 
 
@@ -198,7 +198,7 @@ def export_image(r):
 
 
 def mount_image(r):
-    """Read-only loop device and mount through udisks; sets r.loopdev and r.mountpoint."""
+    # Read-only loop device and mount through udisks; sets r.loopdev and r.mountpoint.
     if not have("udisksctl"):
         r.mount_note = "not mounted: udisksctl is not installed"
         LOG.warn("udisksctl not found; export.img was not mounted. See the README to mount it.")
@@ -241,7 +241,7 @@ def mount_image(r):
 
 
 def _stat_times(mnt):
-    """export path -> [crtime, mtime, atime, ctime] as stat prints them (%.9W %.9Y %.9X %.9Z)."""
+    # export path -> [crtime, mtime, atime, ctime] as stat prints them (%.9W %.9Y %.9X %.9Z).
     paths = []
     for top in ("01_allocated", "02_deleted"):
         for d, dirs, files in os.walk(os.path.join(mnt, top)):
@@ -267,7 +267,7 @@ def _ns(v):
 
 
 def verify_image(r, rows):
-    """Through the read-only mount: every file's hash, every entry's four times, and its extended attributes."""
+    # Through the read-only mount: every file's hash, every entry's four times, and its extended attributes.
     errs = os.path.join(r.fsdir, "image_verify_errors.txt")
     mnt = r.mountpoint
     r.img_verified = False
@@ -323,7 +323,7 @@ def verify_image(r, rows):
 
 
 def remove_exported_folders(r):
-    """-E -I -D: after the final evidence hash, before the manifest."""
+    # -E -I -D: after the final evidence hash, before the manifest.
     if r.mode != "export" or not (r.do_image and r.do_delete) or not r.img_sha:
         return
     if not r.img_verified:
@@ -344,5 +344,5 @@ def remove_exported_folders(r):
 
 
 def _rmtree_ro(path):
-    """rm -rf: read-only files can be removed from writable folders."""
+    # rm -rf: read-only files can be removed from writable folders.
     shutil.rmtree(path)

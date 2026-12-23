@@ -1,4 +1,4 @@
-"""The Sleuth Kit, run as commands: partition tables and filesystems."""
+# The Sleuth Kit, run as commands: partition tables and filesystems.
 
 import os
 import re
@@ -11,9 +11,9 @@ _MMLS_ROW = re.compile(r"^\s*\d+:\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s*(.*)$")
 
 
 class Media:
-    """The disk's data, whatever holds it: a raw image file, split raw segments (.001, .002, ...), E01
-    (EnCase, with its segments), AFF, VMDK or VHD. sleuthkit reads them all; img_cat gives the data
-    itself, so hashes are of the disk, not of its container. A single raw file is read directly."""
+    # The disk's data, whatever holds it: a raw image file, split raw segments (.001, .002, ...), E01
+    # (EnCase, with its segments), AFF, VMDK or VHD. sleuthkit reads them all; img_cat gives the data
+    # itself, so hashes are of the disk, not of its container. A single raw file is read directly.
 
     def __init__(self, image, sector):
         self.image, self.sector = image, sector
@@ -37,8 +37,8 @@ class Media:
         }.get(self.format, f"{self.format} image")
 
     def chunks(self, start=0, length=None, bufsize=8 << 20):
-        """The disk's bytes [start, start + length), in pieces; start and length in whole sectors unless
-        the image is read directly."""
+        # The disk's bytes [start, start + length), in pieces; start and length in whole sectors unless
+        # the image is read directly.
         if length is None:
             length = self.size - start
         if self.direct:
@@ -72,7 +72,7 @@ class Media:
             raise OSError(f"img_cat exited with status {rc}")
 
     def copy_cmd(self, start, length, dest):
-        """A command that writes the disk's bytes [start, start + length) to dest, for reports."""
+        # A command that writes the disk's bytes [start, start + length) to dest, for reports.
         if self.direct:
             return (f"dd if=\"{self.image}\" of={dest} bs=1M iflag=skip_bytes,count_bytes skip={start} "
                     f"count={length}")
@@ -82,7 +82,7 @@ class Media:
 
 
 class Disk:
-    """An image and its sector size, as every sleuthkit command takes them."""
+    # An image and its sector size, as every sleuthkit command takes them.
 
     def __init__(self, image, sector):
         self.image = image
@@ -95,7 +95,7 @@ class Disk:
         return c + list(opts) + [self.image] + [str(a) for a in args]
 
     def mmls(self, alloc_only=False):
-        """The partition table's rows with a start and a length: Meta, ------- (unallocated) and partitions."""
+        # The partition table's rows with a start and a length: Meta, ------- (unallocated) and partitions.
         rows = []
         for line in output(self.cmd("mmls", opts=["-a"] if alloc_only else [])).splitlines():
             m = _MMLS_ROW.match(line)
@@ -108,26 +108,26 @@ class Disk:
         return output(self.cmd("mmls"), merge=True)
 
     def fstype(self, offset):
-        """sleuthkit's name for the filesystem at a sector (ntfs, fat32, ext4, ...), or ""."""
+        # sleuthkit's name for the filesystem at a sector (ntfs, fat32, ext4, ...), or "".
         return output(self.cmd("fsstat", offset, ["-t"])).strip()
 
     def fsstat(self, offset):
         return output(self.cmd("fsstat", offset))
 
     def partition_sectors(self, start):
-        """Length in sectors of the partition starting at a sector, if there is one."""
+        # Length in sectors of the partition starting at a sector, if there is one.
         for p in self.mmls():
             if p.slot != "Meta" and p.start == start and p.length > 0:
                 return p.length
         return None
 
     def fs_sectors(self, start):
-        """Length in sectors of the filesystem starting at a sector, from fsstat."""
+        # Length in sectors of the filesystem starting at a sector, from fsstat.
         m = re.search(r"Total (?:Sector )?Range: [0-9]+ - ([0-9]+)", self.fsstat(start))
         return int(m.group(1)) + 1 if m else None
 
     def fs_label(self, start):
-        """A filesystem's volume label, if it has one."""
+        # A filesystem's volume label, if it has one.
         for line in self.fsstat(start).splitlines():
             if re.match(r"^Volume (Name|Label \(Boot Sector\)):", line):
                 v = line.split(":", 1)[1].strip(" ")

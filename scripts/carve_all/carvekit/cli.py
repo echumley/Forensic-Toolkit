@@ -1,4 +1,4 @@
-"""Command line, checks and setup; then one step (step.run_single) or the whole disk (allmode.main_all)."""
+# Command line, checks and setup; then one step (step.run_single) or the whole disk (allmode.main_all).
 
 import argparse
 import os
@@ -181,7 +181,7 @@ REQUIREMENTS
 
 
 class Run:
-    """Everything one run knows: options, paths, results. Defaults keep the reports safe to write."""
+    # Everything one run knows: options, paths, results. Defaults keep the reports safe to write.
 
     def __init__(self):
         self.self_path = ""
@@ -450,7 +450,7 @@ def prepare_output(r):
 
 
 def probe_output(folder):
-    """What the output filesystem cannot do that an export needs: ([fatal problems], [lesser ones])."""
+    # What the output filesystem cannot do that an export needs: ([fatal problems], [lesser ones]).
     probe = os.path.join(folder, ".fs_probe")
     os.makedirs(probe)
     fatal, minor = [], []
@@ -481,7 +481,7 @@ def probe_output(folder):
 
 
 def write_environment(r):
-    """-v: the machine, tools and filesystems, for troubleshooting a run."""
+    # -v: the machine, tools and filesystems, for troubleshooting a run.
     out = []
 
     def section(title, cmd=None, text=None):

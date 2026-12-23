@@ -1,4 +1,4 @@
-"""Export mode (-E): every file of a volume, by name, hashed as it leaves the image and once written."""
+# Export mode (-E): every file of a volume, by name, hashed as it leaves the image and once written.
 
 import errno
 import fnmatch
@@ -43,9 +43,9 @@ def _iso(v):
 
 
 def parse_istat(text, tid):
-    """From istat output: the size of attribute tid (or of the unnamed $DATA, or FAT's Size:), the
-    $STANDARD_INFORMATION and first $FILE_NAME times (FAT: the directory entry times) as ISO 8601 UTC
-    at istat's full precision, the flags (FAT: File Attributes) and the NTFS security ID."""
+    # From istat output: the size of attribute tid (or of the unnamed $DATA, or FAT's Size:), the
+    # $STANDARD_INFORMATION and first $FILE_NAME times (FAT: the directory entry times) as ISO 8601 UTC
+    # at istat's full precision, the flags (FAT: File Attributes) and the NTFS security ID.
     sec, nfn, flags, secid, size_, t = "", 0, "", "", "", {}
     for line in text.split("\n"):
         if line.startswith("$STANDARD_INFORMATION Attribute Values:"):
@@ -87,8 +87,8 @@ _SUFFIX = re.compile(rb".\.[^.]+$", re.S)
 
 
 class Namer:
-    """Export paths: names longer than the output filesystem allows (in bytes) are shortened, the
-    same way every time, and listed. NTFS names of 255 UTF-16 units can take 765 bytes as UTF-8."""
+    # Export paths: names longer than the output filesystem allows (in bytes) are shortened, the
+    # same way every time, and listed. NTFS names of 255 UTF-16 units can take 765 bytes as UTF-8.
 
     def __init__(self, maxlen):
         self.max = maxlen
@@ -96,7 +96,7 @@ class Namer:
         self.log = []      # (fs_path, export_path) of each shortened name
 
     def fit(self, name, tag):
-        """name with ~tag before its extension, cut to the limit without splitting a UTF-8 character."""
+        # name with ~tag before its extension, cut to the limit without splitting a UTF-8 character.
         ext, base = b"", name
         m = _SUFFIX.search(name)
         if m and len(m.group()) - 1 <= 16:
@@ -126,9 +126,9 @@ class Namer:
 
 
 def build_worklist(fls_lines, namer):
-    """From fls -r -p lines (bytes): the entries to export, as (kind, state, address, fs path,
-    destination, WofCompressedData address), and the other names of files already listed
-    (NTFS hard links), as (link, state, address, fs path, destination, first name's destination, WOF)."""
+    # From fls -r -p lines (bytes): the entries to export, as (kind, state, address, fs path,
+    # destination, WofCompressedData address), and the other names of files already listed
+    # (NTFS hard links), as (link, state, address, fs path, destination, first name's destination, WOF).
     parsed, wofs = [], {}
     for raw in fls_lines:
         if b"\t" not in raw:
@@ -197,13 +197,13 @@ def _init_worker(trace_path):
 
 
 def reparse_point(cfg, entry):
-    """The first 24 bytes of MFT entry's $REPARSE_POINT attribute, as hex."""
+    # The first 24 bytes of MFT entry's $REPARSE_POINT attribute, as hex.
     p = run(_tsk(cfg, "icat", [f"{entry}-192"]), stdout=PIPE, stderr=DEVNULL)
     return (p.stdout or b"")[:24].hex()
 
 
 def wof_algorithm(cfg, entry):
-    """The WOF compression of an MFT entry, from its reparse point; "auto" if unreadable."""
+    # The WOF compression of an MFT entry, from its reparse point; "auto" if unreadable.
     rp = reparse_point(cfg, entry)
     # Tag 0x80000017 (WOF), provider 2 (a compressed file), then the algorithm.
     if rp[0:8] == "17000080" and rp[24:32] == "02000000":
@@ -213,7 +213,7 @@ def wof_algorithm(cfg, entry):
 
 
 def placeholder_kind(cfg, entry):
-    """For a sparse reparse point file without a WOF stream: why its content is not in the volume."""
+    # For a sparse reparse point file without a WOF stream: why its content is not in the volume.
     rp = reparse_point(cfg, entry)
     if fnmatch.fnmatchcase(rp, "1a?00090*"):
         return "a cloud file (OneDrive or another sync client) whose content was not downloaded"
@@ -229,8 +229,8 @@ _RUN = re.compile(r"^\s*Starting address: (\d+|X), length: (\d+)\s*(Sparse)?")
 
 
 def allocation_bitmap(r, path):
-    """Writes the volume's allocated data units (clusters on NTFS, sectors on FAT and exFAT) as a bit array,
-    from blkls -l -a; returns sleuthkit's name for the unit, or None if blkls failed."""
+    # Writes the volume's allocated data units (clusters on NTFS, sectors on FAT and exFAT) as a bit array,
+    # from blkls -l -a; returns sleuthkit's name for the unit, or None if blkls failed.
     p = popen(r.disk.cmd("blkls", r.offset, ["-l", "-a"]), stdout=PIPE, stderr=DEVNULL)
     bm, unit = bytearray(), "unit"
     for line in p.stdout:
@@ -252,8 +252,8 @@ def allocation_bitmap(r, path):
 
 
 def data_runs(cfg, addr):
-    """(first unit, count) of each run of the attribute at addr (entry-type-id), or of the file's data on
-    filesystems without attributes (FAT, exFAT, ext); sparse runs left out."""
+    # (first unit, count) of each run of the attribute at addr (entry-type-id), or of the file's data on
+    # filesystems without attributes (FAT, exFAT, ext); sparse runs left out.
     entry, _, tid = addr.partition("-")
     p = run(["istat", "-r", "-b", str(cfg["sector"]), "-o", str(cfg["offset"]), cfg["image"], entry],
             stdout=PIPE, stderr=DEVNULL)
@@ -269,7 +269,7 @@ def data_runs(cfg, addr):
 
 
 def units_reused(cfg, addr):
-    """(units now allocated, units) of the data of a deleted file's attribute."""
+    # (units now allocated, units) of the data of a deleted file's attribute.
     path = cfg["alloc"]
     if path not in _BITMAP:
         with open(path, "rb") as f:
@@ -285,7 +285,7 @@ def units_reused(cfg, addr):
 
 
 class _Tee:
-    """Writes the copy and hashes the data it is given; a write error stops the writing, not the hashing."""
+    # Writes the copy and hashes the data it is given; a write error stops the writing, not the hashing.
 
     def __init__(self, path):
         self.h = hashlib.sha256()
@@ -323,7 +323,7 @@ def _errtext(fh):
 
 
 def _export_file(cfg, addr, fspath, dest, wof_addr, esize, times8, flags, errline):
-    """Writes one file's copy; returns status, sha256 as read, sha256 as written, size written, times set."""
+    # Writes one file's copy; returns status, sha256 as read, sha256 as written, size written, times set.
     f = os.path.join(cfg["outbase"], dest)
     d = os.path.dirname(f)
     if not os.path.isdir(d):
@@ -420,7 +420,7 @@ def _export_file(cfg, addr, fspath, dest, wof_addr, esize, times8, flags, errlin
 
 
 def export_entries(cfg, idx, entries):
-    """Exports worklist entries; writes chunk.<idx>.rows (metadata.tsv rows), .istat and .err."""
+    # Exports worklist entries; writes chunk.<idx>.rows (metadata.tsv rows), .istat and .err.
     base = os.path.join(cfg["work"], f"chunk.{idx:06d}")
     env = dict(os.environ, TZ="UTC")
     with open(base + ".rows", "w", **TXT) as rows, open(base + ".istat", "w", **TXT) as ist, \
@@ -582,7 +582,7 @@ def export_files(r):
 
 
 def run_export_workers(r, cfg, work):
-    """Exports the worklist in chunks of EXPORT_CHUNK entries, in -j worker processes; returns the chunk count."""
+    # Exports the worklist in chunks of EXPORT_CHUNK entries, in -j worker processes; returns the chunk count.
     chunks = [work[i:i + EXPORT_CHUNK] for i in range(0, len(work), EXPORT_CHUNK)]
     n = len(chunks)
     LOG.info(f"Exporting {len(work)} entries with icat and istat, {r.threads} workers, {n} chunks of up to "
@@ -611,7 +611,7 @@ def run_export_workers(r, cfg, work):
 
 
 def _run_chunk(args):
-    """A worker's job: one chunk; returns (chunk, error or None), so one failed chunk does not stop the rest."""
+    # A worker's job: one chunk; returns (chunk, error or None), so one failed chunk does not stop the rest.
     cfg, idx, entries = args
     try:
         export_entries(cfg, idx, entries)
@@ -626,8 +626,8 @@ def _chunk_rows(work, idx):
 
 
 def link_hardlinks(r, cfg, links, nchunks):
-    """Other names of files already exported become hard links to that copy, as on the volume; a name
-    whose copy was not written is exported on its own (chunk 999999)."""
+    # Other names of files already exported become hard links to that copy, as on the volume; a name
+    # whose copy was not written is exported on its own (chunk 999999).
     r.n_linked = 0
     if not links:
         return [], [], False
@@ -665,8 +665,8 @@ def link_hardlinks(r, cfg, links, nchunks):
 
 
 def assemble_export(r, nchunks, fallback, link_rows, link_errs):
-    """Joins the chunk outputs in worklist order into metadata.tsv, istat.txt and export_errors.tsv,
-    writes files.sha256, and counts the results. Returns the metadata.tsv rows."""
+    # Joins the chunk outputs in worklist order into metadata.tsv, istat.txt and export_errors.tsv,
+    # writes files.sha256, and counts the results. Returns the metadata.tsv rows.
     idxs = list(range(nchunks)) + ([999999] if fallback else [])
     with open(r.meta, "w", **TXT) as m, open(os.path.join(r.fsdir, "istat.txt"), "w", **TXT) as ist, \
             open(r.export_errors, "w", **TXT) as er:
@@ -742,7 +742,7 @@ def make_read_only(*trees):
 
 
 def apply_folder_times(r, rows):
-    """Folders' modified and accessed times, set after every file is written into them."""
+    # Folders' modified and accessed times, set after every file is written into them.
     r.n_dirtimes = 0
     LOG.info("Setting folder timestamps.")
     for row in rows:
@@ -777,7 +777,7 @@ MAXV = 2048   # keeps every file's attributes within ext4's 4 KiB limit
 
 
 def _zone_info(path):
-    """ZoneId, HostUrl and ReferrerUrl from a Zone.Identifier stream's copy, read without changing its accessed time."""
+    # ZoneId, HostUrl and ReferrerUrl from a Zone.Identifier stream's copy, read without changing its accessed time.
     fd = None
     for flags in (os.O_RDONLY | getattr(os, "O_NOATIME", 0), os.O_RDONLY):
         try:
@@ -802,9 +802,9 @@ def _zone_info(path):
 
 
 def _set_xattrs(r, rows, errs):
-    """Every exported file and folder gets, as user.* extended attributes, the metadata Linux has no field
-    for: all timestamps, the original path, state, flags and hash, and where a download came from (its
-    Zone.Identifier stream). The user.xdg.* names follow the freedesktop.org convention."""
+    # Every exported file and folder gets, as user.* extended attributes, the metadata Linux has no field
+    # for: all timestamps, the original path, state, flags and hash, and where a download came from (its
+    # Zone.Identifier stream). The user.xdg.* names follow the freedesktop.org convention.
     out = r.outbase
     zone = {}
     for row in rows:
@@ -890,7 +890,7 @@ def _set_xattrs(r, rows, errs):
 
 
 def apply_xattrs(r, rows):
-    """Before the copies are made read-only: user.* attributes need write access."""
+    # Before the copies are made read-only: user.* attributes need write access.
     errfile = os.path.join(r.fsdir, "xattr_errors.tsv")
     r.n_xfiles = r.n_xdirs = r.n_xfailed = r.n_zones = 0
     LOG.info("Writing metadata to extended attributes.")

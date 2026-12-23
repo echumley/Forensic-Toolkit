@@ -1,4 +1,4 @@
-"""REPORT.txt of one step (every mode but -A)."""
+# REPORT.txt of one step (every mode but -A).
 
 import os
 import pwd
@@ -15,7 +15,7 @@ def examiner():
 
 
 def ext_summary(paths, top=0):
-    """Counts of file paths by extension, most common first; at most top lines (0 = all)."""
+    # Counts of file paths by extension, most common first; at most top lines (0 = all).
     counts = {}
     for p in paths:
         i = p.rfind(".")
@@ -29,7 +29,7 @@ def ext_summary(paths, top=0):
 
 
 def carved_paths(d):
-    """Carved files in a carver's folder, without its own audit.txt, logs and PhotoRec's report.xml."""
+    # Carved files in a carver's folder, without its own audit.txt, logs and PhotoRec's report.xml.
     out = []
     for root, _, files in os.walk(d):
         for f in files:
@@ -251,7 +251,7 @@ def report_carving(r):
 
 
 def report_tools(r):
-    """Which tools did what in this step, with their versions."""
+    # Which tools did what in this step, with their versions.
     v = r.v
     carvers = not (r.mode == "region" and r.skip_carving)
     used = [] if r.mode == "region" else [f"sleuthkit {v['tsk']}"]
@@ -338,7 +338,7 @@ def report_tools(r):
 
 
 def rebuild_commands(r):
-    """Commands that recreate 00_extracted/ byte for byte from the image."""
+    # Commands that recreate 00_extracted/ byte for byte from the image.
     if r.mode == "volume":
         cmds = [f"blkls -b {r.sector} -o {r.offset} \"{r.image}\" > unalloc.blkls"]
         if r.do_slack:

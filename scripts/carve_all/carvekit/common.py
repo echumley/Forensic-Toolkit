@@ -1,4 +1,4 @@
-"""Helpers every part of carvekit uses: logging, running tools, hashing, formats."""
+# Helpers every part of carvekit uses: logging, running tools, hashing, formats.
 
 import calendar
 import hashlib
@@ -38,7 +38,7 @@ def stamp():
 
 
 class Fatal(Exception):
-    """Ends the run with an ERROR line and exit status rc."""
+    # Ends the run with an ERROR line and exit status rc.
 
     def __init__(self, msg, rc=1):
         super().__init__(msg)
@@ -50,7 +50,7 @@ def die(msg, rc=1):
 
 
 class Log:
-    """The console and carve.log: INFO and DEBUG to stdout, WARN and ERROR to stderr, all to the log."""
+    # The console and carve.log: INFO and DEBUG to stdout, WARN and ERROR to stderr, all to the log.
 
     def __init__(self):
         self.file = None
@@ -117,7 +117,7 @@ def close_trace():
 
 
 def run(cmd, *, stdin=None, stdout=None, stderr=None, input=None, cwd=None, env=None):
-    """Runs a tool and returns its CompletedProcess; never raises. A tool that cannot start exits 127."""
+    # Runs a tool and returns its CompletedProcess; never raises. A tool that cannot start exits 127.
     cmd = [str(c) for c in cmd]
     if input is None and stdin is None:
         stdin = DEVNULL
@@ -135,7 +135,7 @@ def run(cmd, *, stdin=None, stdout=None, stderr=None, input=None, cwd=None, env=
 
 
 def popen(cmd, **kw):
-    """subprocess.Popen, traced like run()."""
+    # subprocess.Popen, traced like run().
     cmd = [str(c) for c in cmd]
     kw.setdefault("stdin", DEVNULL)
     trace("+ " + shlex.join(cmd))
@@ -143,7 +143,7 @@ def popen(cmd, **kw):
 
 
 def output(cmd, merge=False, env=None):
-    """A tool's standard output as text (with its error output if merge), whatever its exit status."""
+    # A tool's standard output as text (with its error output if merge), whatever its exit status.
     p = run(cmd, stdout=PIPE, stderr=STDOUT if merge else DEVNULL, env=env)
     return dec(p.stdout or b"")
 
@@ -153,13 +153,13 @@ def have(tool):
 
 
 def vnum(cmd):
-    """The first version number in a tool's output, e.g. 4.12.1."""
+    # The first version number in a tool's output, e.g. 4.12.1.
     m = re.search(r"[0-9]+\.[0-9]+(?:\.[0-9]+)*", output(cmd, merge=True))
     return m.group() if m else "unknown"
 
 
 def tool_version(pattern, cmd):
-    """The first line of a tool's version output that matches pattern."""
+    # The first line of a tool's version output that matches pattern.
     for line in output(cmd, merge=True).splitlines():
         if re.search(pattern, line, re.I):
             return line
@@ -177,7 +177,7 @@ def sha256_file(path):
 
 
 def hash_file(path, algos):
-    """{algorithm: hex digest} of a file, every algorithm in one read."""
+    # {algorithm: hex digest} of a file, every algorithm in one read.
     hs = {a: hashlib.new(a) for a in algos}
     with open(path, "rb") as f:
         while True:
@@ -202,7 +202,7 @@ def free_bytes(path):
 
 
 def human(b):
-    """Bytes as bytes, KiB, MiB, GiB or TiB."""
+    # Bytes as bytes, KiB, MiB, GiB or TiB.
     units = ["bytes", "KiB", "MiB", "GiB", "TiB"]
     v, i = float(b), 0
     while v >= 1024 and i < 4:
@@ -212,14 +212,14 @@ def human(b):
 
 
 def sum_line(h, path):
-    """A sha256sum line, with sha256sum's escaping of backslashes, newlines and carriage returns."""
+    # A sha256sum line, with sha256sum's escaping of backslashes, newlines and carriage returns.
     if any(c in path for c in "\\\n\r"):
         return "\\" + h + "  " + path.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
     return f"{h}  {path}"
 
 
 def parse_sum_line(line):
-    """(hash, path) from a sha256sum line, escapes undone."""
+    # (hash, path) from a sha256sum line, escapes undone.
     esc = line.startswith("\\")
     if esc:
         line = line[1:]
@@ -237,7 +237,7 @@ _ISO = re.compile(r"^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d+))?Z$")
 
 
 def iso_parts(v):
-    """(seconds since 1970, nanoseconds) of an ISO 8601 UTC time as metadata.tsv holds it, or None."""
+    # (seconds since 1970, nanoseconds) of an ISO 8601 UTC time as metadata.tsv holds it, or None.
     m = _ISO.match(v or "")
     if not m:
         return None
@@ -252,7 +252,7 @@ def iso_ns(v):
 
 
 def read_tsv(path):
-    """Rows of a TSV file with a header line, as dicts."""
+    # Rows of a TSV file with a header line, as dicts.
     with open(path, encoding=ENC, errors=ERRS, newline="\n") as f:
         head = f.readline().rstrip("\n").split("\t")
         rows = []

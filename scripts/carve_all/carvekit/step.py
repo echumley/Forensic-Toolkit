@@ -1,4 +1,4 @@
-"""One step (volume, region or export mode): from the image hash to the manifest and report."""
+# One step (volume, region or export mode): from the image hash to the manifest and report.
 
 import filecmp
 import hashlib
@@ -14,7 +14,7 @@ CARVE_FS = ("ntfs", "fat12", "fat16", "fat32", "exfat")
 
 
 def timed(r, name, fn, *a):
-    """Runs fn; with -v, logs how long it took and adds it to debug/timings.tsv."""
+    # Runs fn; with -v, logs how long it took and adds it to debug/timings.tsv.
     t0 = time.monotonic()
     res = fn(*a)
     if r.verbose:
@@ -28,7 +28,7 @@ def timed(r, name, fn, *a):
 # ---------------------------------------------------------------- evidence hashing
 
 def hash_media(r, algos):
-    """{algorithm: hex digest} of the disk's data (not of an E01 or other container), in one read."""
+    # {algorithm: hex digest} of the disk's data (not of an E01 or other container), in one read.
     hs = {a: hashlib.new(a) for a in algos}
     try:
         for b in r.media.chunks():
@@ -137,8 +137,8 @@ _NOT_CARVED = re.compile(r"(audit\.txt|\.log|/report\.xml)$")
 
 
 def output_files(root, prune=(), skip=()):
-    """Regular files under root as ./relative paths in byte order, without the top-level prune folders
-    and skip files."""
+    # Regular files under root as ./relative paths in byte order, without the top-level prune folders
+    # and skip files.
     out = []
     for d, dirs, files in os.walk(root):
         top = d == root
@@ -185,7 +185,7 @@ def write_manifest(r):
 
 
 def carved_files(role, base, manifest):
-    """(role, sha256, path) of the carved files a step's manifest.sha256 lists."""
+    # (role, sha256, path) of the carved files a step's manifest.sha256 lists.
     out = []
     with open(manifest, encoding=ENC, errors=ERRS) as f:
         for line in f:
@@ -196,9 +196,9 @@ def carved_files(role, base, manifest):
 
 
 def link_identical(entries):
-    """The first file with a given hash is kept. Each later carved file (C) with that hash, once its
-    content is confirmed byte for byte, becomes a hard link to it, so the data is stored once under every
-    name. Kept files (K) are never replaced. Returns (files linked, bytes saved)."""
+    # The first file with a given hash is kept. Each later carved file (C) with that hash, once its
+    # content is confirmed byte for byte, becomes a hard link to it, so the data is stored once under every
+    # name. Kept files (K) are never replaced. Returns (files linked, bytes saved).
     first, n, saved = {}, 0, 0
     for role, h, p in entries:
         if not os.path.isfile(p):

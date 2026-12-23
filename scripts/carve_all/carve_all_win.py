@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Multi-tool file carving and export of a Windows (NTFS) disk image. Run with -h for the manual.
-
-The work is done by the carvekit package next to this file.
-"""
+# Multi-tool file carving and export of a Windows (NTFS) disk image. Run with -h for the manual.
+#
+# The work is done by the carvekit package next to this file.
+#
+# All supporting files/scripts can be found at https://
 
 import os
 import sys

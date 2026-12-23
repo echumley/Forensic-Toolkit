@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds a small GPT disk image whose every test case has a known answer, without root.
+USAGE = """Builds a small GPT disk image whose every test case has a known answer, without root.
 
     make_test_disk.py OUTDIR
 
@@ -46,7 +46,7 @@ BASIC_DATA = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
 
 
 def blob(seed, n):
-    """n deterministic bytes that do not compress or repeat."""
+    # n deterministic bytes that do not compress or repeat.
     out = bytearray()
     i = 0
     while len(out) < n:
@@ -65,7 +65,7 @@ def sh(*cmd, **kw):
 # ---------------------------------------------------------------- NTFS editing
 
 class Ntfs:
-    """An NTFS volume image, edited in place."""
+    # An NTFS volume image, edited in place.
 
     def __init__(self, path):
         self.path = path
@@ -78,7 +78,7 @@ class Ntfs:
         return int(sh("ifind", "-n", name, self.path).split()[0].split("-")[0])
 
     def clusters(self, inode, attr="\\$DATA", name="N/A"):
-        """The clusters of an entry's non-resident attribute, from istat."""
+        # The clusters of an entry's non-resident attribute, from istat.
         out, take = [], False
         for line in sh("istat", self.path, inode).splitlines():
             if line.startswith("Type: "):
@@ -92,7 +92,7 @@ class Ntfs:
         return out
 
     def _read(self, pos, size):
-        """A multi-sector structure (MFT record, INDX block) with its fixups undone."""
+        # A multi-sector structure (MFT record, INDX block) with its fixups undone.
         with open(self.path, "rb") as f:
             f.seek(pos)
             r = bytearray(f.read(size))
@@ -118,9 +118,9 @@ class Ntfs:
         self._write(self.mft * self.cs + inode * self.rec, r)
 
     def unlink(self, inode, parent=5):
-        """Removes a file's entry from its folder's $I30 index blocks, as Windows does on deletion: the
-        entries after it move up, and the removed entry is left in the block's slack after the in-use
-        part, where sleuthkit finds deleted names."""
+        # Removes a file's entry from its folder's $I30 index blocks, as Windows does on deletion: the
+        # entries after it move up, and the removed entry is left in the block's slack after the in-use
+        # part, where sleuthkit finds deleted names.
         for c in self.clusters(parent, "\\$INDEX_ALLOCATION", "$I30"):
             pos = c * self.cs
             b = self._read(pos, self.cs)
@@ -144,7 +144,7 @@ class Ntfs:
 
     @staticmethod
     def attrs(r):
-        """(offset, type) of each attribute in a record."""
+        # (offset, type) of each attribute in a record.
         off = struct.unpack_from("<H", r, 0x14)[0]
         while True:
             t, ln = struct.unpack_from("<II", r, off)
@@ -167,7 +167,7 @@ class Ntfs:
         self.write_rec(inode, r)
 
     def move_data(self, inode, lcn, count):
-        """Rewrites the entry's $DATA run list as one run of count clusters at lcn."""
+        # Rewrites the entry's $DATA run list as one run of count clusters at lcn.
         r = self.read_rec(inode)
         for off, t in self.attrs(r):
             if t != 0x80 or not r[off + 8]:
@@ -190,7 +190,7 @@ class Ntfs:
         raise SystemExit(f"entry {inode} has no non-resident $DATA")
 
     def set_bits(self, clusters, value):
-        """Marks clusters allocated (1) or free (0) in $Bitmap."""
+        # Marks clusters allocated (1) or free (0) in $Bitmap.
         bm = self.clusters(6)
         with open(self.path, "r+b") as f:
             for c in clusters:
@@ -227,7 +227,7 @@ def put(disk, sector, src_path=None, data=None):
 
 def main():
     if len(sys.argv) != 2:
-        raise SystemExit(__doc__)
+        raise SystemExit(USAGE)
     out = os.path.abspath(sys.argv[1])
     os.makedirs(out, exist_ok=True)
     disk, tmp = os.path.join(out, "disk.img"), os.path.join(out, "tmp")

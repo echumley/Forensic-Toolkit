@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs carve_all_win.py on the disk make_test_disk.py built, and checks each case against expected.json.
+USAGE = """Runs carve_all_win.py on the disk make_test_disk.py built, and checks each case against expected.json.
 
     check_test_disk.py TESTDIR
 
@@ -28,7 +28,7 @@ def check(name, ok, detail=""):
 
 
 def carve_all(args, out, expect=0):
-    """Runs carve_all_win.py into out; shows its output only if it exits other than expected."""
+    # Runs carve_all_win.py into out; shows its output only if it exits other than expected.
     if os.path.exists(out):
         shutil.rmtree(out)
     p = subprocess.run([sys.executable, SCRIPT] + args + ["-o", out], capture_output=True, text=True)
@@ -44,7 +44,7 @@ def metadata(out):
 
 def main():
     if len(sys.argv) != 2:
-        raise SystemExit(__doc__)
+        raise SystemExit(USAGE)
     tdir = os.path.abspath(sys.argv[1])
     img = os.path.join(tdir, "disk.img")
     exp = json.load(open(os.path.join(tdir, "expected.json")))

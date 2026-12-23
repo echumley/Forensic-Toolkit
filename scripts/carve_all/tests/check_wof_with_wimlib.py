@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks carvekit's WOF decoder against wimlib's, on the WOF-compressed files of a real export.
+USAGE = """Checks carvekit's WOF decoder against wimlib's, on the WOF-compressed files of a real export.
 
     check_wof_with_wimlib.py EXPORT_DIR [LIBWIM]
 
@@ -65,7 +65,7 @@ def report_value(report, key):
 
 def main():
     if len(sys.argv) not in (2, 3):
-        raise SystemExit(__doc__)
+        raise SystemExit(USAGE)
     out = sys.argv[1]
     lib = sys.argv[2] if len(sys.argv) == 3 else ctypes.util.find_library("wim")
     if not lib:

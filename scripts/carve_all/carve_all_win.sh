@@ -181,7 +181,7 @@ SCALPEL_NOTE=""    # why scalpel did not run, for the log and report
 SKIPPED=()         # optional tools that are not installed
 declare -A CARVE_FAILED=()   # output directories of carvers that exited non-zero
 
-# ---------------------------------------------------------------- helpers
+# ------------ helpers ------------
 
 usage() {   # print the comment block at the top of this file
   local rc="${1:-1}"
@@ -248,7 +248,7 @@ on_signal() {
   exit 130
 }
 
-# ---------------------------------------------------------------- setup
+# ------------ setup ------------
 
 parse_args() {
   local opt
@@ -530,7 +530,7 @@ print_header() {
   fi
 }
 
-# ---------------------------------------------------------------- evidence hashing
+# ------------ evidence hashing ------------
 
 hash_image_before() {
   if [[ -n "$PARENT_SHA" ]]; then
@@ -570,7 +570,7 @@ hash_image_after() {
   fi
 }
 
-# ---------------------------------------------------------------- volume mode
+# ------------ volume mode ------------
 
 find_volume() {
   local start len s l best_len=0
@@ -644,7 +644,7 @@ extract_unallocated() {
   FM_FLAGS=(-q -b "$UNIT")
 }
 
-# ---------------------------------------------------------------- export mode
+# ------------ export mode ------------
 
 export_files() {
   local sectors vol_bytes avail
@@ -1565,7 +1565,7 @@ apply_folder_times() {   # after every file is written, since writing into a fol
   done < <(awk -F'\t' -v OFS='\037' 'NR > 1 && $5 == "dir" && $12 != "" { print $2, $4, $12, $14 }' "$META")
 }
 
-# ---------------------------------------------------------------- export image (-I)
+# ------------ export image (-I) ------------
 
 # Converts an ISO 8601 UTC time from metadata.tsv into ext4's encoding:
 # (seconds, *_extra). ext4 holds 1901-12-13 to 2446-05-10, as signed 32-bit
@@ -1843,7 +1843,7 @@ verify_image() {   # needs MOUNTPOINT; sets IMG_VERIFIED
   fi
 }
 
-# ---------------------------------------------------------------- region mode
+# ------------ region mode ------------
 
 extract_region() {
   local avail got
@@ -1965,7 +1965,7 @@ find_boot_sectors() {
   done < <(awk '/^Block: [0-9]+/ { print $2 }' "$SIGDIR/sigfind_55aa.txt")
 }
 
-# ---------------------------------------------------------------- carving
+# ------------ carving ------------
 
 write_scalpel_conf() {
   cat > "$1" <<'EOF'
@@ -2050,7 +2050,7 @@ run_bulk_extractor() {
   fi
 }
 
-# ---------------------------------------------------------------- manifest and report
+# ------------ manifest and report ------------
 
 write_manifest() {
   info "Hashing all output files."
@@ -2501,7 +2501,7 @@ remove_extracted() {
   fi
 }
 
-# ---------------------------------------------------------------- all mode (-A)
+# ------------ all mode (-A) ------------
 
 fs_sectors() {   # length in sectors of the filesystem starting at sector $1, from fsstat
   fsstat -b "$SECTOR" -o "$1" "$IMAGE" 2>/dev/null \
@@ -3079,7 +3079,7 @@ main_all() {
   exit "$rc"
 }
 
-# ---------------------------------------------------------------- main
+# ------------ main ------------
 
 main() {
   ARGS=("$@")

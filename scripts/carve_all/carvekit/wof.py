@@ -1,11 +1,10 @@
-"""Decompresses WOF (Windows Overlay Filter) compressed files.
-
-A file Windows compressed with WOF (CompactOS, compact /exe) keeps its data in
-its :WofCompressedData stream, and its own data stream is empty. The stream
-holds a chunk offset table, then the chunks, each compressed on its own with
-XPRESS Huffman (4, 8 or 16 KiB chunks) or LZX (32 KiB). Chunks that cannot be
-decompressed are written as zeros, and the reason is returned.
-"""
+# Decompresses WOF (Windows Overlay Filter) compressed files.
+#
+# A file Windows compressed with WOF (CompactOS, compact /exe) keeps its data in
+# its :WofCompressedData stream, and its own data stream is empty. The stream
+# holds a chunk offset table, then the chunks, each compressed on its own with
+# XPRESS Huffman (4, 8 or 16 KiB chunks) or LZX (32 KiB). Chunks that cannot be
+# decompressed are written as zeros, and the reason is returned.
 
 CHUNK = {"xpress4k": 4096, "xpress8k": 8192, "xpress16k": 16384, "lzx": 32768}
 
@@ -15,7 +14,7 @@ class Bad(Exception):
 
 
 def huff_table(lens, nsyms):
-    """Canonical Huffman decode table, codes read MSB first: entry = sym << 5 | len, -1 = no code."""
+    # Canonical Huffman decode table, codes read MSB first: entry = sym << 5 | len, -1 = no code.
     maxlen = max(lens[:nsyms]) if nsyms else 0
     if maxlen == 0:
         return None, 0
@@ -43,7 +42,7 @@ def copy_match(out, olen, off, mlen):
 
 
 def xpress(src, ulen):
-    """MS-XCA LZ77+Huffman ("XPRESS Huffman"), one chunk of at most 64 KiB."""
+    # MS-XCA LZ77+Huffman ("XPRESS Huffman"), one chunk of at most 64 KiB.
     n = len(src)
     if n < 260:
         raise Bad("chunk shorter than its Huffman table")
@@ -126,7 +125,7 @@ for _s in range(50):
 
 
 class Bits:
-    """wimlib's input_bitstream: 16-bit little-endian words, read MSB first, filled one word at a time."""
+    # wimlib's input_bitstream: 16-bit little-endian words, read MSB first, filled one word at a time.
 
     def __init__(self, data):
         self.d = data
@@ -295,7 +294,7 @@ def lzx(src, ulen):
 
 
 def chunks(data, size, cs):
-    """(start, end) of each chunk in the stream, after its chunk offset table."""
+    # (start, end) of each chunk in the stream, after its chunk offset table.
     n = (size + cs - 1) // cs
     esz = 8 if size > 0xFFFFFFFF else 4
     tbl = (n - 1) * esz if n else 0
@@ -323,7 +322,7 @@ def chunk(data, a, b, ulen, algo):
 
 
 def guess(data, size):
-    """The algorithm whose chunk table is consistent and whose first chunk decompresses."""
+    # The algorithm whose chunk table is consistent and whose first chunk decompresses.
     for algo in ("xpress4k", "xpress8k", "xpress16k", "lzx"):
         cs = CHUNK[algo]
         try:
@@ -339,7 +338,7 @@ def guess(data, size):
 
 
 def decompress(data, algo, size):
-    """(file data, problem or None) for a :WofCompressedData stream; algo may be "auto"."""
+    # (file data, problem or None) for a :WofCompressedData stream; algo may be "auto".
     if algo == "auto":
         algo = guess(data, size)
         if algo is None:

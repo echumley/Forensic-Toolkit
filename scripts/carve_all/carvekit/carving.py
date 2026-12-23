@@ -1,4 +1,4 @@
-"""Volume mode (free space of a filesystem) and region mode (raw sectors): extraction and the carvers."""
+# Volume mode (free space of a filesystem) and region mode (raw sectors): extraction and the carvers.
 
 import glob
 import os
@@ -27,7 +27,7 @@ bitlocker  y  8192  \xeb\x58\x90-FVE-FS-
 
 
 def tool_out(r, name):
-    """Where a tool's console output goes: debug/<name>.out with -v, else nowhere."""
+    # Where a tool's console output goes: debug/<name>.out with -v, else nowhere.
     return os.path.join(r.debug_dir, f"{name}.out") if r.verbose else os.devnull
 
 
@@ -143,7 +143,7 @@ def entropy_map(r):
 
 
 def boot_sector_type(r, blk):
-    """What the 0x55AA sector at region sector blk is, from its ID fields."""
+    # What the 0x55AA sector at region sector blk is, from its ID fields.
     with open(r.target, "rb") as f:
         f.seek(blk * r.sector)
         raw = "".join(chr(c) if 32 <= c < 127 else "." for c in f.read(90))
@@ -161,7 +161,7 @@ def boot_sector_type(r, blk):
 
 
 def scan_55aa(path, sector):
-    """Region sectors whose bytes 510-511 are 55 AA, the end of every boot sector and partition table."""
+    # Region sectors whose bytes 510-511 are 55 AA, the end of every boot sector and partition table.
     hits, base, blk = [], 0, max(64 * BUF // sector, 1) * sector
     with open(path, "rb") as f:
         while True:
@@ -198,7 +198,7 @@ def carver_failed(r, name, outdir, own_log):
 
 
 def _carve(r, name, cmd, cwd=None):
-    """Runs a carver with its console output in debug/<name>.out (-v) and its errors in the log."""
+    # Runs a carver with its console output in debug/<name>.out (-v) and its errors in the log.
     with open(tool_out(r, name), "wb") as out:
         p = run(cmd, stdout=out, stderr=PIPE, cwd=cwd)
     if p.stderr:
@@ -236,7 +236,7 @@ def run_carvers(r):
 
 
 def _offset(field):
-    """The image offset a bulk_extractor feature line starts with: 123 of 123-GZIP-45."""
+    # The image offset a bulk_extractor feature line starts with: 123 of 123-GZIP-45.
     m = re.match(r"\s*([0-9]+)", field)
     return int(m.group(1)) if m else 0
 

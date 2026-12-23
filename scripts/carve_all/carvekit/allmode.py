@@ -1,4 +1,4 @@
-"""All mode (-A): every partition and unallocated range of the disk, one step each, and a report on the whole."""
+# All mode (-A): every partition and unallocated range of the disk, one step each, and a report on the whole.
 
 import glob
 import os
@@ -19,8 +19,8 @@ BOOT_FS = ("NTFS", "exFAT", "FAT32", "FAT12/16")   # boot sectors of filesystems
 # ---------------------------------------------------------------- the plan
 
 def plan_all(r):
-    """Reads the partition table: free space to carve (carve_vols), raw ranges to carve (regions) and
-    filesystems to export (exports), each (start, sectors, description)."""
+    # Reads the partition table: free space to carve (carve_vols), raw ranges to carve (regions) and
+    # filesystems to export (exports), each (start, sectors, description).
     r.carve_vols, r.regions, r.exports, r.known_fs, r.layout, r.found_fs = [], [], [], [], [], []
     r.image_sectors = r.media.size // r.sector
     r.beyond = []   # (what, first sector, last sector) the partition table places past the image's end
@@ -68,13 +68,13 @@ def plan_all(r):
 
 
 def covered(r, sec):
-    """True if a sector lies in a filesystem already planned for export, or is its backup boot sector
-    (the sector just past the filesystem's own range, on NTFS)."""
+    # True if a sector lies in a filesystem already planned for export, or is its backup boot sector
+    # (the sector just past the filesystem's own range, on NTFS).
     return any(fstart <= sec <= fstart + flen for fstart, flen in r.known_fs)
 
 
 def run_step(r, name, what, opts):
-    """Runs one step as its own run of this script, in ALL_ROOT/name, its output relayed to this log."""
+    # Runs one step as its own run of this script, in ALL_ROOT/name, its output relayed to this log.
     r.step_names.append(name)
     r.step_what.append(what)
     LOG.echo()
@@ -157,7 +157,7 @@ def run_all(r):
 
 
 def discover_filesystems(r):
-    """Filesystems at boot sectors the region steps found, not yet planned: their files are exported too."""
+    # Filesystems at boot sectors the region steps found, not yet planned: their files are exported too.
     found = 0
     for tsv in sorted(glob.glob(os.path.join(r.all_root, "carved", "*_region_*", "05_boot_sectors", "boot_sectors.tsv"))):
         for row in read_tsv(tsv):
@@ -183,7 +183,7 @@ def discover_filesystems(r):
 # ---------------------------------------------------------------- the whole-disk report
 
 def step_results(d):
-    """The main results of one step, from its REPORT.txt."""
+    # The main results of one step, from its REPORT.txt.
     rep = os.path.join(d, "REPORT.txt")
     if not os.path.isfile(rep):
         return ["no REPORT.txt: the step did not finish; see its carve.log"]
@@ -226,7 +226,7 @@ def step_results(d):
 
 
 def fs_desc(r, start, fstype):
-    """NTFS, label "Data" for the filesystem at a sector."""
+    # NTFS, label "Data" for the filesystem at a sector.
     label = r.disk.fs_label(start)
     return fstype.upper() + (f', label "{label}"' if label else "")
 
@@ -236,7 +236,7 @@ def fs_or_none(r, start, fstype):
 
 
 def find_step(r, kind, sector):
-    """Index of the step of a kind (unalloc, region, files) at a sector, if any."""
+    # Index of the step of a kind (unalloc, region, files) at a sector, if any.
     for i, name in enumerate(r.step_names):
         n = os.path.basename(name).split("_", 1)[-1]
         k, _, s = n.rpartition("_")
@@ -252,7 +252,7 @@ def step_ref(r, i, pad):
 
 
 def region_hits(r, k):
-    """What each boot sector the region step k found is, and what was done with it."""
+    # What each boot sector the region step k found is, and what was done with it.
     tsv = os.path.join(r.all_root, r.step_names[k], "05_boot_sectors", "boot_sectors.tsv")
     if not os.path.isfile(tsv):
         return []
@@ -287,7 +287,7 @@ def region_hits(r, k):
 
 
 def meta_inside(r, start, length):
-    """The partition table structures within a range."""
+    # The partition table structures within a range.
     items = []
     for kind, s, n, desc, _ in r.layout:
         if kind == "meta" and start <= s < start + length:
@@ -512,8 +512,8 @@ def _bundled(rel):
 
 
 def make_bundle(r):
-    """review_bundle.tar.gz: the reports, logs and metadata of every step, without the recovered files.
-    The exported trees are pruned, so a recovered file called REPORT.txt is never included."""
+    # review_bundle.tar.gz: the reports, logs and metadata of every step, without the recovered files.
+    # The exported trees are pruned, so a recovered file called REPORT.txt is never included.
     picked = []
     for top in (r.run_name, "carved", "extracted"):
         for d, dirs, files in os.walk(os.path.join(r.all_root, top)):
@@ -533,9 +533,9 @@ def make_bundle(r):
 
 
 def dedupe_all(r):
-    """Across steps: carved files identical to a carve of another step become hard links to it. Carved files
-    are never linked to exported ones, which carry their own times and extended attributes; a carved file
-    identical to an exported file is listed in carved_also_exported.tsv instead."""
+    # Across steps: carved files identical to a carve of another step become hard links to it. Carved files
+    # are never linked to exported ones, which carry their own times and extended attributes; a carved file
+    # identical to an exported file is listed in carved_also_exported.tsv instead.
     entries = []
     for m in sorted(glob.glob(os.path.join(r.all_root, "carved", "*", "manifest.sha256"))):
         entries += carved_files("C", os.path.dirname(m), m)
@@ -561,8 +561,8 @@ def dedupe_all(r):
 
 
 def write_root_manifest(r):
-    """ALL_ROOT/<run>.sha256: every file this run wrote, paths relative to ALL_ROOT. The hashes the steps
-    already took (the exported files' as they were written) are reused; everything else is hashed now."""
+    # ALL_ROOT/<run>.sha256: every file this run wrote, paths relative to ALL_ROOT. The hashes the steps
+    # already took (the exported files' as they were written) are reused; everything else is hashed now.
     entries = {}
     for m in glob.glob(os.path.join(r.all_root, "carved", "*", "manifest.sha256")) + \
             glob.glob(os.path.join(r.all_root, "extracted", "*", "manifest.sha256")):
